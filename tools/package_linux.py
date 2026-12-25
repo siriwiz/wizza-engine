@@ -1,6 +1,8 @@
 """Stage Linux x86-64 server assets without models, local configuration, logs or caches."""
 import argparse
 import hashlib
+import os
+import subprocess
 from pathlib import Path
 import shutil
 from zipfile import ZipFile
@@ -24,6 +26,7 @@ def stage(out, build, cuda, wheels):
     out.mkdir(parents=True, exist_ok=False)
     (out / "models").mkdir()
     for pattern in ("LICENSE", "README.md", "start-wizza-linux.sh", "docs/release-2.5.11.md",
+                    "docs/release-2.5.13.md", "native-v2/AUTO-PACK-RTX.md",
                     "config/wizza-qwen*.json", "tools/wizza*.py", "server/wizza*.py",
                     "web/*.css", "web/*.js", "web/*.html", "web/*.svg", "web/*.woff2",
                     "web/*.png", "web/chat-licenses.txt", "web/comparison.json"):
@@ -46,6 +49,13 @@ def stage(out, build, cuda, wheels):
     for lib in ("libcudart.so.12","libcublas.so.12","libcublasLt.so.12"):
         install(out, cuda/"lib64"/lib, "bin/"+lib)
     install(out, cuda/"LICENSE", "bin/NVIDIA-CUDA-LICENSE.txt")
+    # An older worker can load the stock quant but reject mixed gate/up pairs.
+    for name in ("wizza-engine", "wizza-flashnext"):
+        probe = subprocess.run([str((out/"bin"/name).resolve()), "--wizza-pack-features"],
+                               env=dict(os.environ, LD_LIBRARY_PATH=str((out/"bin").resolve())),
+                               capture_output=True, text=True, timeout=30, check=True)
+        if "split-gu-v2" not in (probe.stdout+" "+probe.stderr).split():
+            raise ValueError(f"{name} lacks the v2.5.13 mixed gate/up kernels")
     for wheel in wheels.glob("*.whl"):
         install(out, wheel, "bin/wheels/"+wheel.name)
     for tag in ("cp312","cp314"):

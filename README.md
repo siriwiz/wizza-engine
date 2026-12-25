@@ -23,6 +23,8 @@
 
 [Download Wizza Engine v2.5.13 with Desktop](https://github.com/siriwiz/wizza-engine/releases/download/v2.5.13/wizza-engine-v2.5.13-windows-x64.7z) · [What’s new](docs/release-2.5.13.md) · [Setup](#installation)
 
+[Linux x86-64 server with DFlash2](https://github.com/siriwiz/wizza-engine/releases/download/v2.5.13/wizza-engine-v2.5.13-linux-x64.tar.gz) · [Linux instructions](docs/release-2.5.13.md#linux-x86-64)
+
 Choose a model, start the engine and chat in one window. Open **Telemetry** beside a reply to see prefill speed, decode speed and free VRAM. The sliders in the header open per-model settings.
 
 ![Wizza Desktop running AtomicChat Qwen4 with live telemetry beside a chat](docs/assets/wizza-desktop.png)
@@ -108,7 +110,7 @@ Fast can use Q8 KV to save GPU memory. Answers may differ.
 <details>
 <summary>Linux installation</summary>
 
-The v2.5.13 release ships a Windows x64 archive. For Linux, see the source build below. If you already have the separate Linux x86-64 runtime, extract it and open its directory. Use a current NVIDIA driver, Python 3.12 or 3.14 and the matching `python3-venv`. The package includes CUDA runtime libraries, offline Python wheels and separate Qwen4 and Flash Next DFlash2 helpers. Supply your own model shards. Start the local API and Studio with
+Extract `wizza-engine-v2.5.13-linux-x64.tar.gz` and open its directory. Run `sha256sum -c SHA256SUMS` before starting. Use a current NVIDIA driver, Python 3.12 or 3.14 and the matching `python3-venv`. The package includes CUDA runtime libraries, offline Python wheels and separate Qwen4 and Flash Next DFlash2 helpers. Supply your own model shards. Start the local API and Studio with
 
 ```bash
 bash start-wizza-linux.sh models/qwen4-35b-a3b-iq4-xs-atomic --mode focus
