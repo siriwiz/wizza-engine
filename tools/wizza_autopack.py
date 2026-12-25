@@ -1,5 +1,5 @@
 """
-WIZZA ENGINE v2.5.10 — ZERO-CONFIG PURE WIZZA AUTO-PACKER
+WIZZA ENGINE v2.5.13 — ZERO-CONFIG PURE WIZZA AUTO-PACKER
 ======================================================
 100% self-contained Wizza pack builder for Qwen4-35B-A3B (40L) & Qwen3.8-Flash-Next (48L)
 and any `qwen4exp` GGUF quantization (single-shard or multi-shard, split mid-layer, Hadamard APR).
@@ -116,7 +116,6 @@ GGML_TYPES: dict[int, tuple[str, int, int]] = {
 
 FLOAT_TYPES = {"F32", "F16", "BF16"}
 PACK_ALIGN = 64
-NVFP4_TAIL_BYTES = 16
 SHARD_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
 # Pack-internal IDs only. Keep in sync with native-v2/engine/include/wizza/mixed_gu.hpp.
 # One ID per ordered pair leaves the existing shard and offset grammar unchanged.
@@ -127,17 +126,25 @@ MIXED_GU = {pair: 200 + i for i, pair in enumerate((
 
 
 # Unscaled roles with both CPU vec_dot and CUDA row_dot implementations.
-SPLIT_ROLES = frozenset((2,3,6,7,8,10,11,12,13,14,16,17,18,19,20,21,22,23,29,39,41,42))
+SPLIT_ROLES = frozenset((2,3,6,7,8,10,11,12,13,14,16,17,18,19,20,21,22,23,29,39,40,41,42,144,145,146,147,148,149))
 
 
-def gu_format(gate: int, up: int) -> int:
-    if gate == up:
+def side_scales(names):
+    return any("_exps" in name and "scale" in name for name in names)
+
+
+def gu_format(gate: int, up: int, down=None) -> int:
+    # Raw NVFP4 GGUFs keep their block scales inline. Even equal GU roles
+    # need a split ID so a legacy external scale tail is never read.
+    if gate == up and gate != 40 and down != 40:
         return gate if gate in GGML_TYPES else -1
     # A format ID is internal to native_experts.txt. Never use it as a GGUF type.
     if (gate, up) in MIXED_GU:
         return MIXED_GU[gate, up]
     if gate in SPLIT_ROLES and up in SPLIT_ROLES:
-        return 256 + gate * 64 + up
+        def slot(t):
+            return t-96 if 144 <= t <= 149 else t
+        return 256 + slot(gate) * 64 + slot(up)
     return -1
 
 
@@ -719,6 +726,12 @@ def pack_is_valid(pack_dir: Path, primary_gguf: Path) -> tuple[bool, str]:
         if not f.is_file() or f.stat().st_size == 0:
             return False, f"missing {f.name}"
 
+    if not (pack_dir/"experts.bin").is_file():
+        for line in (pack_dir/"native_experts.txt").read_text("utf8",errors="replace").splitlines():
+            fields = line.split()
+            if len(fields) >= 8 and fields[0].isdigit() and (fields[1] == "40" or
+                    (fields[2] == "40" and fields[1].isdigit() and int(fields[1]) < 200)):
+                return False, "obsolete external NVFP4 scale tail"
     meta_p = pack_dir / "wizza_pack_meta.json"
     if meta_p.is_file():
         try:
@@ -1293,6 +1306,8 @@ def build_wizza_pack(
             fh.close()
 
     # Build native_experts.txt (v3, v4 if a layer spans shards, v5 if Hadamard-folded)
+    if side_scales(where):
+        raise ValueError("External expert scales require the GGUF backend")
     had_text = _build_hadamard_spec(meta0, n_layers)
     split_inside_layer = False
     ne_lines: list[str] = []
@@ -1308,15 +1323,14 @@ def build_wizza_pack(
         for proj in (t_g, t_u, t_d):
             if proj.dims[0] % GGML_TYPES[proj.type_id][1]:
                 raise ValueError(f"Unsupported block alignment in {proj.name}")
-        gu_type = gu_format(t_g.type_id, t_u.type_id)
-        if gu_type < 0 or (t_g.type_id != t_u.type_id and (n_layers not in (40, 48) or t_d.type_id == 40 or had_text is not None)):
+        gu_type = gu_format(t_g.type_id, t_u.type_id, t_d.type_id)
+        if gu_type < 0 or (gu_type >= 200 and (n_layers not in (40, 48) or had_text is not None)):
             raise ValueError(f"Layer {l}: unsupported gate ({t_g.type_name}) and up ({t_u.type_name})")
         d_type = t_d.type_id
         gate_bytes = t_g.nbytes // n_expert
         up_bytes = t_u.nbytes // n_expert
         down_bytes = t_d.nbytes // n_expert
-        nvfp4_extra = NVFP4_TAIL_BYTES if (gu_type == 40 or d_type == 40) else 0
-        blob_bytes = gate_bytes + up_bytes + down_bytes + nvfp4_extra
+        blob_bytes = gate_bytes + up_bytes + down_bytes
         gate_off = g_g.data_start + t_g.offset
         up_off = g_u.data_start + t_u.offset
         down_off = g_d.data_start + t_d.offset
@@ -1351,7 +1365,7 @@ def build_wizza_pack(
     meta_payload = {
         "schema": 2,
         "tool": "tools/wizza_autopack.py",
-        "wizza_version": "2.5.10",
+        "wizza_version": "2.5.13",
         "arch": arch,
         "n_layers": n_layers,
         "n_expert": n_expert,
@@ -1538,7 +1552,7 @@ def ensure_wizza_pack(
 
 
 def _cli_main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Wizza Engine v2.5.10 — Pure Zero-Config Auto-Packer for qwen4exp GGUFs")
+    ap = argparse.ArgumentParser(description="Wizza Engine v2.5.13 — Pure Zero-Config Auto-Packer for qwen4exp GGUFs")
     ap.add_argument("--gguf", required=True, help="Path to primary .gguf (or shard 00001-of-NNNNN)")
     ap.add_argument("--out", default="", help="Output pack directory (default: <gguf-dir>/pack)")
     actions = ap.add_mutually_exclusive_group()

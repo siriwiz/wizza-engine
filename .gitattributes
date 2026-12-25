@@ -1,3 +1,4 @@
 # Blank context lines in unified diffs contain a required leading space.
 native-muse/*.patch text eol=lf whitespace=-blank-at-eol
 start-wizza-linux.sh text eol=lf
+native-v2/build-dgx-spark.sh text eol=lf

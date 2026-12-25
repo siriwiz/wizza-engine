@@ -57,6 +57,47 @@ def record(folder: Path, cc: int, *, tested=False, universal=False, qualificatio
     (folder / "manifest.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
 
 
+def build_avx2(work: Path, jobs: int):
+    """Build the CPU spill library from the same sources and ABI as the base worker."""
+    build = work / "avx2"
+    subprocess.run(["cmake", "-S", str(work / "src"), "-B", str(build), "-G", "Ninja",
+                    "-DCMAKE_BUILD_TYPE=Release", "-DGGML_CUDA=OFF", "-DGGML_NATIVE=OFF",
+                    "-DGGML_AVX=ON", "-DGGML_AVX2=ON", "-DGGML_AVX512=OFF",
+                    "-DGGML_CCACHE=OFF", "-DLLAMA_BUILD_TESTS=OFF", "-DLLAMA_BUILD_EXAMPLES=OFF",
+                    "-DLLAMA_BUILD_TOOLS=OFF", "-DLLAMA_BUILD_SERVER=OFF", "-DLLAMA_OPENSSL=OFF",
+                    "-DBUILD_SHARED_LIBS=ON"], check=True)
+    subprocess.run(["cmake", "--build", str(build), "--target", "ggml-cpu",
+                    "-j", str(max(1, jobs))], check=True)
+
+
+def package_rtx(work: Path):
+    """Include the parity tester. Device qualification is done after installation."""
+    folder = work / "build/bin"
+    libs = work / "build/ggml/src"
+    source = work / "src"
+    shutil.copy2(source / "LICENSE", folder)
+    shutil.copytree(source / "licenses", folder / "licenses", dirs_exist_ok=True)
+    subprocess.run(["cl", "/nologo", "/O2", "/EHsc", "/std:c++17", "/MD",
+                    "/I" + str(source / "ggml/include"), str(HERE / "tests/universal_graph.cpp"),
+                    str(libs / "ggml-base.lib"), str(libs / "ggml-cuda/ggml-cuda.lib"),
+                    "/Fe:" + str(folder / "wizza-dense-check.exe")], cwd=work, check=True)
+    subprocess.run(["cl", "/nologo", "/O2", "/EHsc", "/std:c++17", "/MD",
+                    "/I" + str(source / "ggml/include"), str(HERE / "tests/paired_graph.cpp"),
+                    str(libs / "ggml-base.lib"), str(libs / "ggml-cpu.lib"), str(libs / "ggml-cuda/ggml-cuda.lib"),
+                    "/Fe:" + str(folder / "wizza-dense-pairs.exe")], cwd=work, check=True)
+    avx = folder / "avx2"
+    avx.mkdir(exist_ok=True)
+    for src in (work / "avx2/bin/ggml-cpu.dll", folder / "llama-server.exe"):
+        shutil.copy2(src, avx)
+    names = sorted(p for p in folder.rglob("*") if p.suffix.lower() in {".exe", ".dll"})
+    manifest = dict(layout="dense-stripes-v2", commit=COMMIT, system="win32", machine="amd64",
+                    targets=[75, 86, 89, 120], auto_layout=True, qualification="on-device-v1",
+                    sha256={p.relative_to(folder).as_posix(): sha(p) for p in names},
+                    patches={k: sha(HERE / k) for k in PATCHES + ["universal-dense.patch", "rtx-types.patch"]})
+    (folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    print(folder)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("work", type=Path, help="New directory for sources and build output")
@@ -64,6 +105,7 @@ def main():
     ap.add_argument("--sm", type=int, help="Default is the first local GPU")
     ap.add_argument("--device", type=int, default=0, help="Local NVIDIA device for validation")
     ap.add_argument("--jobs", type=int, default=4)
+    ap.add_argument("--rtx", action="store_true", help="Cross-build shared Windows Dense v2 worker. Qualification runs on each host.")
     ap.add_argument("--configure-only", action="store_true")
     ap.add_argument("--install", action="store_true", help="Copy into an unused bin/muse-auto-v2-smXX folder")
     layout = ap.add_mutually_exclusive_group()
@@ -72,7 +114,9 @@ def main():
     args = ap.parse_args()
     if args.configure_only and args.install:
         ap.error("Choose a configure-only run or an installation")
-    cc = args.sm
+    if args.rtx and (args.install or not args.universal or args.sm or sys.platform != "win32"):
+        ap.error("--rtx is a Windows Dense v2 cross build. Do not use --sm or --install.")
+    cc = 75 if args.rtx else args.sm
     if not cc:
         cap = subprocess.check_output(["nvidia-smi", "--query-gpu=compute_cap",
                                        "--format=csv,noheader", "-i", str(args.device)], text=True).strip()
@@ -82,6 +126,10 @@ def main():
     targets = subprocess.check_output(["nvcc", "--list-gpu-code"], text=True)
     if str(cc) not in re.findall(r"sm_(\d+)", targets):
         ap.error(f"Installed CUDA toolkit cannot compile SM {cc}")
+    if args.rtx:
+        for sm in (75, 86, 89, 120):
+            if f"sm_{sm}" not in targets.split():
+                ap.error(f"CUDA toolkit cannot compile SM{sm}")
     work = args.work.resolve()
     work.mkdir(parents=True, exist_ok=False)
     src, build = work / "src", work / "build"
@@ -94,11 +142,14 @@ def main():
         raise ValueError("Pinned llama.cpp source does not match expected SHA-256")
     src.mkdir()
     subprocess.run(["tar", "-xzf", str(archive.resolve()), "-C", str(src), "--strip-components", "1"], check=True)
-    for patch in PATCHES + (["universal-dense.patch"] if args.universal else ["muse-dense.patch"]):
+    for patch in PATCHES + (["universal-dense.patch"] if args.universal else ["muse-dense.patch"]) + (["rtx-types.patch"] if args.rtx else []):
         subprocess.run(["git", "apply", "--no-index", str(HERE / patch)], cwd=src, check=True)
+    arch = "75-real;86-real;89-real;120-real;120-virtual" if args.rtx else str(cc)
+    cpu = ["-DGGML_NATIVE=OFF", "-DGGML_AVX512=OFF", "-DGGML_AVX2=OFF", "-DGGML_AVX=OFF",
+           "-DGGML_F16C=OFF", "-DGGML_FMA=OFF", "-DGGML_BMI2=OFF", "-DGGML_SSE42=OFF"] if args.rtx else ["-DGGML_NATIVE=ON"]
     subprocess.run(["cmake", "-S", str(src), "-B", str(build), "-G", "Ninja",
-                    "-DCMAKE_BUILD_TYPE=Release", "-DGGML_CUDA=ON", f"-DCMAKE_CUDA_ARCHITECTURES={cc}",
-                    "-DGGML_NATIVE=ON", "-DGGML_CUDA_GRAPHS=ON", "-DLLAMA_BUILD_TESTS=OFF",
+                    "-DCMAKE_BUILD_TYPE=Release", "-DGGML_CUDA=ON", f"-DCMAKE_CUDA_ARCHITECTURES={arch}",
+                    *cpu, "-DGGML_CUDA_GRAPHS=ON", "-DLLAMA_BUILD_TESTS=OFF",
                     "-DLLAMA_BUILD_EXAMPLES=OFF", "-DLLAMA_BUILD_TOOLS=ON", "-DLLAMA_BUILD_SERVER=ON",
                     "-DLLAMA_BUILD_UI=OFF", "-DLLAMA_OPENSSL=OFF", "-DGGML_CCACHE=OFF",
                     "-DLLAMA_BUILD_COMMON=ON", "-DBUILD_SHARED_LIBS=ON"], check=True)
@@ -109,6 +160,10 @@ def main():
     folder = build / "bin"
     shutil.copy2(src / "LICENSE", folder)
     shutil.copytree(src / "licenses", folder / "licenses", dirs_exist_ok=True)
+    if args.rtx:
+        build_avx2(work, args.jobs)
+        package_rtx(work)
+        return
     qualification = None
     if args.universal and args.install:
         local = subprocess.check_output(["nvidia-smi", "--query-gpu=compute_cap",

@@ -1,5 +1,5 @@
 """
-WIZZA ENGINE v2.5.10 — NATIVE PROCESS BRIDGE, NVML TELEMETRY & LOG PARSER
+WIZZA ENGINE v2.5.13 — NATIVE PROCESS BRIDGE, NVML TELEMETRY & LOG PARSER
 ======================================================================
 100% pure Wizza implementation using Python stdlib + ctypes (nvml.dll / kernel32.dll).
 Zero dependency on external control packages.
@@ -762,6 +762,12 @@ class WizzaEngineBridge:
                             k, v = part.split("=", 1)
                             self.info[k] = v
                 elif line.startswith("READY"):
+                    if self.cfg.get("_require_p2p"):
+                        from wizza_multigpu import direct_ready
+                        with self.log_path.open("rb") as boot:
+                            boot.seek(start_offset)
+                            if not direct_ready(boot.read().decode("utf8", "replace")):
+                                raise EngineError("Native peer cache did not confirm direct P2P")
                     parts = line.split()
                     if len(parts) >= 2 and parts[1].isdigit():
                         self.max_context = int(parts[1])
@@ -900,13 +906,13 @@ class WizzaEngineBridge:
             return None, "Auto"
         thai_n = sum(1 for ch in prompt_tail_text if "\u0e00" <= ch <= "\u0e7f")
         if thai_n < 4:
-            return "dflash2", "DFlash2 Q4"
+            return "dflash2", f"DFlash2 {self.cfg.get('_df2_quant', 'Q4')}"
         wants_code_math = bool(self._CODE_MATH_RE.search(prompt_tail_text))
         wants_prose = bool(self._THAI_PROSE_RE.search(prompt_tail_text))
         if wants_prose and not wants_code_math:
             return "mtp", "MTP (Thai Prose)"
         if wants_code_math or has_tools or thinking_on:
-            return "dflash2", "DFlash2 Q4 (Thai+Code/Think)"
+            return "dflash2", f"DFlash2 {self.cfg.get('_df2_quant', 'Q4')} (Thai+Code/Think)"
         return "mtp", "MTP (Thai)"
 
     def model_state_snapshot(self) -> dict[str, Any]:
@@ -947,7 +953,7 @@ class WizzaEngineBridge:
 
                 samp = dict(sampling or {})
                 chosen_draft = samp.get("draft")
-                draft_lbl = "MTP (Forced)" if chosen_draft == "mtp" else ("DFlash2 Q4 (Forced)" if chosen_draft == "dflash2" else "Auto")
+                draft_lbl = "MTP (Forced)" if chosen_draft == "mtp" else (f"DFlash2 {self.cfg.get('_df2_quant', 'Q4')} (Forced)" if chosen_draft == "dflash2" else "Auto")
                 if not chosen_draft:
                     auto_d, auto_lbl = self.choose_drafter(
                         prompt_tail_text,

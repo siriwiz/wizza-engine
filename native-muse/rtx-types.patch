@@ -1,0 +1,15 @@
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1235,6 +1235,12 @@
+         (uintptr_t(t->data) & 127u) || strncmp(t->name,"blk.",4)) return;
+     const char * opt = std::getenv("WIZZA_DENSE_PACK");
+     if (!opt || strcmp(opt,"1")) return;
++    // Qualification is per device and per GGML storage type. A mixed GGUF can
++    // use ordinary CUDA blocks on some projections and Dense v2 on the rest.
++    if (const char * mask = std::getenv("WIZZA_DENSE_TYPE_MASK")) {
++        const unsigned id = (unsigned)t->type;
++        if (id >= 64 || !(std::strtoull(mask, nullptr, 16) & (1ULL << id))) return;
++    }
+     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+     if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < 750) return;
+     const char * kind = strchr(t->name+4,'.');

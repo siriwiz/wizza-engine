@@ -4,7 +4,11 @@ Dense Pack is restricted to the `muse-glimmer` architecture in the GGUF header. 
 
 ## Windows launcher
 
-The v2.5.9 Windows x64 runtime includes two Muse paths. Wizza selects the prebuilt Dense v2 worker on SM89 with AVX-512. For other RTX 20–50 configurations without a matching qualified local build it selects the bundled multi-architecture CUDA worker. This path can use a lossless disk cache and does not run the custom Dense v2 kernels. Keep both subfolders under `bin` when upgrading.
+Windows x64 v2.5.12 keeps previously qualified single-GPU builds, including the SM89 AVX-512 path. The shared Muse worker includes SM75, SM86, SM89 and SM120 code. It uses an x64 CPU baseline and a separate AVX2 build for CPU spill. Keep the worker folders and the CUDA runtime libraries under `bin` together.
+
+On the first launch with a new GPU, driver, worker or combination of tensor types, the shared worker compares standard and packed projections in both orders. It checks byte-for-byte output parity on ten shapes per eligible type. It only enables a type when both the decode and prefill groups hold their speed in both runs and their combined time improves by at least 2%. Any other type retains standard storage. This microbenchmark cannot guarantee an end-to-end speedup. Validation and load errors retain the prior CUDA fallback.
+
+`WIZZA_DENSE_RUNTIME=rtx` requests the shared build for testing. Set `WIZZA_MUSE_DRAFT` to a local compatible draft path to override automatic discovery. A manual choice is still subject to the memory and context limits. The launcher never selects another target to satisfy a draft. When the draft is too large, automatic discovery can choose a smaller compatible assistant while keeping the target window. The original target can also run alone.
 
 The portable worker includes SM86 and SM89 device code and PTX for SM75, SM80 and SM90 among other targets. [NVIDIA's driver can compile compatible PTX on first use](https://docs.nvidia.com/cuda/blackwell-compatibility-guide/index.html). Allow extra time on first launch. Release inference checks used an RTX 4070 SUPER. Linux ARM64 systems such as DGX Spark require a separate build.
 
@@ -35,7 +39,7 @@ Q2_K   Q3_K     Q4_K    Q5_K   Q6_K     MXFP4  NVFP4
 
 The loader repacks immutable, 128-byte-aligned, contiguous 2D attention and FFN projections in GPU memory. Width must be divisible by 512 and at least 1024. Height must be divisible by 128. IQ2_XS uses the original planes. The other supported types use stripes of 512 values per row, with unchanged quant blocks. The kernels use the original reduction order. The few-row MMQ code accounts for the physical row offset in both the ring buffer and the WMMA path. CPU layers, embeddings, unsupported types, views, large or irregular shapes and allocations without temporary scratch retain normal storage. The worker does not convert the target model to another bit depth. No disk copy is needed for native packing.
 
-The model architecture still has to be supported by the pinned backend. There is no new MMQ kernel here for IQ1_M, floating-point weights or other unlisted types. Parallel device plans retain the prior worker. Runtime timings can affect adaptive speculative decoding. Identical kernel tests do not guarantee identical complete responses.
+The model architecture still has to be supported by the pinned backend. There is no new MMQ kernel here for IQ1_M, floating-point weights or other unlisted types. Layer splits use the intersection of the safe tensor types across the selected devices. FP32, FP16, BF16, FP8 E4M3, IQ1_M, TQ1_0, TQ2_0 and PTQ1_0 retain their original layouts and can use CPU operations depending on backend support. Runtime timings can affect adaptive speculative decoding. Identical kernel tests do not guarantee identical complete responses.
 
 ## Build and qualify a worker
 
@@ -50,3 +54,8 @@ python native-muse/build_dense.py build-muse-v2 --install
 ```
 
 Use a fresh directory. Supply `--archive PATH` to work offline. The default applies the two common patches and the independent universal CUDA patch. `--legacy-v1` is reserved for reproducing the old layout. Installation requires exact output agreement across 220 graph cases and verified MMVQ and MMQ dispatches for 22 tensor types. The result is published under `bin/muse-auto-v2-smNN/`. A compiler supporting another target can cross-build with `--sm NN` without installing. Build and validate on the actual deployment host.
+
+
+## Reproduction
+
+Use a Visual Studio x64 developer shell with CUDA 12.9, CMake and Ninja. Run `python native-muse/build_dense.py work-rtx --rtx --archive cache/dense-source.tar.gz` and copy the resulting `work-rtx/build/bin` tree into `bin/muse-rtx-v2`. The shared build contains a qualification executable and manifest. Run `python tools/check_muse_rtx.py` for the offline matrix. It varies synthetic file sizes independently of storage type and checks selection logic. Run `python tools/check_muse_pairs.py` with the Windows package to verify each visible GPU. Its `native-muse/tests/paired_graph.cpp` helper exercises two projections for each ordered format pair. Neither test represents a full GGUF inference benchmark.

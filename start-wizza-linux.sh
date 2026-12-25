@@ -1,29 +1,27 @@
 #!/usr/bin/env bash
-# ==============================================================================
-# WIZZA ENGINE v2.5.10 — LINUX & NVIDIA DGX SPARK LAUNCHER
-# ==============================================================================
-# Auto-detects RTX 20/30/40/50, A100, H100/H200, B100/B200, and DGX Spark GB10
-# (sm_121, 128 GB Unified Memory) via wizza_autotune.py and starts the API server.
-#
-# Usage:
-#   ./start-wizza-linux.sh                # Qwen4-35B-A3B Hyper (auto-tuned)
-#   ./start-wizza-linux.sh focus          # Qwen4-35B-A3B Focus
-#   ./start-wizza-linux.sh turbo          # Qwen4-35B-A3B Turbo
-#   ./start-wizza-linux.sh lossless       # Qwen4-35B-A3B Lossless
-#   ./start-wizza-linux.sh flashnext      # Qwen3.8-Flash-Next IQ2_XS
-#   ./start-wizza-linux.sh mistral5       # Mistral 5 Nano
-#   ./start-wizza-linux.sh /path/to/model.gguf
-# ==============================================================================
+# Wizza Engine v2.5.11 · headless Linux API and Studio
 set -euo pipefail
 cd "$(dirname "$0")"
-
 TARGET="${1:-hyper}"
 shift || true
 
-if [[ ! -x "bin/wizza-engine" && "$TARGET" != "mistral5" ]]; then
-  echo "[WIZZA] Native Linux binary not found at bin/wizza-engine."
-  echo "[WIZZA] Building for this host now (native-v2/build-dgx-spark.sh)..."
-  bash native-v2/build-dgx-spark.sh
+if [[ -d bin/wheels ]]; then
+  # Offline runtime. Never install packages into the user's global Python.
+  export LD_LIBRARY_PATH="$PWD/bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  if [[ ! -x .venv/bin/python3 ]]; then
+    python3 -m venv .venv || { echo "Install python3-venv for your Python version." >&2; exit 1; }
+  fi
+  PY=.venv/bin/python3
+  if ! "$PY" -c 'import jinja2, numpy, regex' 2>/dev/null; then
+    "$PY" -m pip install --no-index --find-links=bin/wheels jinja2 numpy regex
+  fi
+  for file in wizza-engine wizza-flashnext qwen4-dflash2-v1.zip flashnext-dflash2-v1.zip; do
+    [[ -s bin/$file ]] || { echo "Incomplete Linux runtime. Missing bin/$file" >&2; exit 1; }
+  done
+else
+  PY=python3
+  if [[ ! -x bin/wizza-engine && "$TARGET" != mistral5 ]]; then
+    CUDA_ARCHS="${CUDA_ARCHS:-native}" bash native-v2/build-dgx-spark.sh
+  fi
 fi
-
-exec python3 server/wizza_server.py --model "$TARGET" "$@"
+exec "$PY" server/wizza_server.py --model "$TARGET" "$@"

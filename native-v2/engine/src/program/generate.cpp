@@ -3835,8 +3835,8 @@ int main(int argc, char** argv) {
         }
         if (std::strcmp(argv[i], "--wizza-pack-features") == 0) {
             std::puts(wizza::core::kCompiledGeometry.n_embd == 2048
-                      ? "ple-q4_1 projection-views-v1 projection-views-v2 ple-native-v2 split-gu-v1"
-                      : "ple-q4_1 projection-views-v1 ple-native-v2 split-gu-v1");
+                      ? "ple-q4_1 projection-views-v1 projection-views-v2 ple-native-v2 split-gu-v1 split-gu-v2"
+                      : "ple-q4_1 projection-views-v1 ple-native-v2 split-gu-v1 split-gu-v2");
             return 0;
         }
         // `wizza --expert-support GU,D,N_EMBD,N_FF` (#6059): whether this BUILD has GPU expert kernels for experts of these ggml types

@@ -1,5 +1,5 @@
 {
-  "engine_brand": "WIZZA ENGINE v2.5.10 — HYPERCORE FOCUS (EXACT INDEXED DFLASH2)",
+  "engine_brand": "WIZZA ENGINE v2.5.13 — HYPERCORE FOCUS (EXACT INDEXED DFLASH2)",
   "exe": "bin/wizza-engine.exe",
   "auto_tune": true,
   "lib_dirs": [
@@ -87,7 +87,6 @@
     "WIZZA_ROUTE_TAIL_SKIP": "0",
     "WIZZA_SM89_PERF": "1",
     "WIZZA_DF2_INDEXED_HEAD": "1",
-    "WIZZA_DF2_CB_HOST": "1",
     "WIZZA_DF2_CB_PRUNED_VRAM": "1",
     "WIZZA_DF2_CTX_ROWS": "1024",
     "WIZZA_PREFILL_WARM_CACHE": "1",

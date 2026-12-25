@@ -1,5 +1,5 @@
 {
-  "engine_brand": "WIZZA ENGINE v2.5.10 — HYPERCORE (QWEN 3.8 FLASH-NEXT IQ2_XS + INDEXED DFLASH2)",
+  "engine_brand": "WIZZA ENGINE v2.5.13 — HYPERCORE (QWEN 3.8 FLASH-NEXT IQ2_XS + INDEXED DFLASH2)",
   "exe": "bin/wizza-flashnext.exe",
   "auto_tune": true,
   "lib_dirs": [
@@ -51,7 +51,6 @@
     "WIZZA_GDN_TC": "1",
     "WIZZA_GDN_TC_NP": "1",
     "WIZZA_DF2_INDEXED_HEAD": "1",
-    "WIZZA_DF2_CB_HOST": "1",
     "WIZZA_DF2_CB_PRUNED_VRAM": "1",
     "WIZZA_DF2_CTX_ROWS": "1024",
     "WIZZA_PREFILL_WARM_CACHE": "1",

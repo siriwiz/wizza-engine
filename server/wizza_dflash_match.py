@@ -8,13 +8,16 @@ from wizza_autotune import inspect_gguf_spec
 def _identity(name):
     # Quantization, local sharding and packaging don't change the base model.
     s = re.sub(r"(?i)-\d{5}-of-\d{5}$", "", name)
-    s = re.sub(r"(?i)[ ._-]+(?:i?q[1-8](?:_[a-z0-9]+)*|[a-z]*fp\d+|bf16|f16|f32)$", "", s)
-    s = re.sub(r"(?i)[ ._-]+(?:uncensored|abliterated)$", "", s)
+    s = re.sub(r"(?i)^dflash(?:-?2)?[ ._-]+", "", s)
+    # GGUF metadata can end in either order, with a quantizer prefix.
+    for _ in range(2):
+        s = re.sub(r"(?i)[ ._-]+(?:(?:ad|ud|int4)[ ._-]+)?(?:(?:i|p?t)?q[1-8](?:_[a-z0-9]+)*|(?:mx|nv)?fp(?:4|8|16|32)|f8_e4m3|bf16|f16|f32|uncensored|abliterated)$", "", s)
     return re.sub(r"[^a-z0-9]+", "", s.casefold())
 
 
 def compatible(target, draft):
-    if target.arch != "muse-glimmer" or target.is_dflash_draft or draft.arch not in ("dflash", "dflash2"):
+    if (target.arch != "muse-glimmer" or target.is_moe or target.is_ple_only or target.is_dflash_draft
+            or draft.arch not in ("dflash", "dflash2") or draft.is_moe or not draft.is_dflash_draft):
         return False
     taps = draft.draft_layers
     if (not 2 <= draft.draft_block_size <= 256 or draft.is_ple_only or not taps or len(set(taps)) != len(taps)
@@ -29,7 +32,7 @@ def compatible(target, draft):
     return bool(_identity(target.name)) and _identity(target.name) == _identity(draft.base_name or draft.name)
 
 
-def find_dflash2(primary: Path, root: Path | None = None, *, available_gib=None):
+def draft_groups(primary: Path, root: Path | None = None):
     """Use metadata, proximity and available space. Do not infer compatibility from filenames."""
     target = inspect_gguf_spec(primary)
     if target.is_moe or target.is_dflash_draft or target.arch != "muse-glimmer":
@@ -55,6 +58,16 @@ def find_dflash2(primary: Path, root: Path | None = None, *, available_gib=None)
                     matches.append((draft.total_gib, p))
             except (ValueError, OSError, OverflowError, TypeError):
                 continue
+        if matches:
+            yield matches
+
+
+def find_dflash2(primary: Path, root: Path | None = None, *, available_gib=None, context=0):
+    target = inspect_gguf_spec(primary)
+    for matches in draft_groups(primary, root):
+        if context:
+            matches = [(size, path) for size, path in matches
+                       if (inspect_gguf_spec(path).context_length or context) >= context]
         if matches:
             if len(matches) == 1:
                 return matches[0][1]

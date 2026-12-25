@@ -22,6 +22,8 @@ int main(int argc,char** argv) {
             GGML_TYPE_IQ3_S,GGML_TYPE_IQ3_XXS,GGML_TYPE_IQ4_NL,GGML_TYPE_IQ4_XS,GGML_TYPE_MXFP4,GGML_TYPE_NVFP4,
             GGML_TYPE_Q1_0,GGML_TYPE_Q2_0,GGML_TYPE_Q2_K,GGML_TYPE_Q3_K,GGML_TYPE_Q4_0,GGML_TYPE_Q4_1,
             GGML_TYPE_Q4_K,GGML_TYPE_Q5_0,GGML_TYPE_Q5_1,GGML_TYPE_Q5_K,GGML_TYPE_Q6_K,GGML_TYPE_Q8_0 }) {
+        // A first run need only validate the types present in this GGUF.
+        if (argc>2 && !(std::strtoull(argv[2], nullptr, 16) & (1ULL << unsigned(type)))) continue;
         const int k=4096, m=1024;
         const auto bytes=ggml_row_size(type,k)*m;
         std::vector<unsigned char> w(bytes),back(bytes);

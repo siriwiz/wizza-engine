@@ -1,6 +1,11 @@
 """Wizza hardware discovery and launch planning. Plans are estimates, not a fit guarantee."""
 from __future__ import annotations
 
+if __package__:
+    from . import wizza_devices
+else:
+    import wizza_devices
+
 import copy
 import ctypes
 import json
@@ -61,6 +66,7 @@ class GpuDeviceInfo:
     vram_free_mib: int
     pcie_gen: int = 4
     pcie_width: int = 16
+    uuid: str = ''
 
     @property
     def cc(self) -> int:
@@ -106,6 +112,9 @@ class HardwareProfile:
     physical_cores: int = 0
     l3_cores: int = 0
 
+    def visible_gpus(self, env=None):
+        return wizza_devices.visible(self.gpus, env or {})
+
     def device(self, index: int) -> GpuDeviceInfo | None:
         return next((g for g in self.gpus if g.index == index), None)
 
@@ -138,6 +147,7 @@ class AutoTuneReport:
     pool_workers: int | None = None
     calibration: str = "not applicable"
     adaptive_draft: bool = False
+    gpu_transport: str = "single"
 
     def to_dict(self) -> dict[str, Any]:
         g = self.hardware.device(self.primary_gpu_index) or self.hardware.primary_gpu
@@ -149,6 +159,7 @@ class AutoTuneReport:
             "arch_tier": self.arch_tier,
             "primary_gpu_index": self.primary_gpu_index,
             "multi_gpu_indices": list(self.multi_gpu_indices),
+            "gpu_transport": self.gpu_transport,
             "gpu_count": len(self.hardware.gpus),
             "gpu_name": g.name if g else "Unknown",
             "gpu_arch": g.arch_label if g else "Unknown",
@@ -251,6 +262,12 @@ def _probe_nvidia_gpus() -> list[GpuDeviceInfo]:
                     width.value = 16
             except Exception:
                 pass
+            identity = ctypes.create_string_buffer(96)
+            try:
+                if lib.nvmlDeviceGetUUID(h, identity, len(identity)):
+                    identity.value = b""
+            except AttributeError:
+                pass
             gpus.append(
                 GpuDeviceInfo(
                     index=idx,
@@ -261,6 +278,7 @@ def _probe_nvidia_gpus() -> list[GpuDeviceInfo]:
                     vram_free_mib=v_free,
                     pcie_gen=int(gen.value),
                     pcie_width=int(width.value),
+                    uuid=identity.value.decode('ascii', 'ignore'),
                 )
             )
     except Exception:
@@ -1330,6 +1348,7 @@ def _auto_tune_universal_gguf(
         warnings.append(f"GPU {primary.name} (sm_{primary.cc}) is older than Turing (sm_75); verify CUDA compatibility")
 
     # 1. Compute single-GPU vs multi-GPU effective usable VRAM
+    ordinal = hw.gpus.index(primary) if "CUDA_VISIBLE_DEVICES" in env or "CUDA_VISIBLE_DEVICES" in os.environ else primary.index
     primary_usable = _compute_gpu_usable_vram(primary, warnings)
     model_gib = model_spec.total_gib
     draft_gib = draft_spec.total_gib if draft_spec is not None else 0.0
@@ -1359,16 +1378,16 @@ def _auto_tune_universal_gguf(
         effective_vram = round(sum(usable_map.values()), 2)
         split_weights = [str(max(1, int(round(usable_map[g.index])))) if g.index in active_set else "0" for g in hw.gpus]
         _set_arg(args, "-sm", "layer")
-        _set_arg(args, "-mg", str(primary.index))
+        _set_arg(args, "-mg", str(ordinal))
         _set_arg(args, "-ts", ",".join(split_weights))
         changes.append(
-            f"Multi-GPU tensor-split ({len(active_gpus)} GPUs, {effective_vram:.1f} GiB usable) -> -sm layer -mg {primary.index} -ts {','.join(split_weights)}"
+            f"Multi-GPU tensor-split ({len(active_gpus)} GPUs, {effective_vram:.1f} GiB usable) -> -sm layer -mg {ordinal} -ts {','.join(split_weights)}"
         )
     else:
         effective_vram = primary_usable
         if len(hw.gpus) > 1 or primary.index != 0:
             _set_arg(args, "-sm", "none")
-            _set_arg(args, "-mg", str(primary.index))
+            _set_arg(args, "-mg", str(ordinal))
             _set_arg(args, "-ts", None)
             if primary.index != 0:
                 changes.append(f"Primary GPU auto-selected -> GPU #{primary.index} ({primary.name})")
@@ -1401,6 +1420,33 @@ def _auto_tune_universal_gguf(
         )
         ws = _compute_workspace_gib(ub_cand, include_draft and has_draft, n_active)
         return round(effective_vram - (m_vram + d_vram + kv_vram + ws), 3)
+
+    # When the default draft would push a Muse pair off GPU, retry with a
+    # compatible draft that fits the same context, KV precision and batch.
+    if (muse and is_dflash and draft_path and cfg.get("muse_auto_draft")
+            and _resolve_model_path(cfg["muse_auto_draft"], wizza_root) == draft_path
+            and _get_arg(args, "-md") and model_path and model_path.is_file()):
+        ctx = requested or cur_ctx
+        def draft_room(candidate):
+            kv = estimate_kv_gib(model_spec, ctx, dense_kv_order[0],
+                                 draft_spec=candidate, draft_kv_type=dense_kv_order[0])
+            return (effective_vram - model_gib + model_spec.token_embd_gib - candidate.total_gib
+                    - kv - _compute_workspace_gib(256, True, n_active))
+        if draft_room(draft_spec) < safe_buf:
+            from wizza_dflash_match import draft_groups
+            for group in draft_groups(model_path, wizza_root):
+                candidates = [inspect_gguf_spec(p) for _, p in group]
+                fits = [d for d in candidates if (not d.context_length or d.context_length >= ctx)
+                        and draft_room(d) >= safe_buf]
+                if fits:
+                    draft_spec = max(fits, key=lambda d: d.total_gib)
+                    draft_gib = draft_spec.total_gib
+                    draft_path = draft_spec.path
+                    _set_arg(args, "-md", str(draft_path))
+                    _set_arg(args, "--spec-draft-n-max", str(draft_spec.draft_block_size - 1))
+                    _set_arg(args, "--spec-draft-n-ubatch", str(draft_spec.draft_block_size))
+                    changes.append(f"Muse: selected {draft_path.name} to keep the full window resident")
+                    break
 
     # Try Regime 1: 100% Full-GPU Resident (all transformer layers in VRAM!)
     full_plan: dict[str, Any] | None = None
@@ -1899,6 +1945,7 @@ def _auto_tune_universal_gguf(
         arch_tier=primary.arch_label,
         primary_gpu_index=primary.index,
         multi_gpu_indices=multi_gpu_indices,
+        gpu_transport="layer split" if multi_gpu_indices else "single",
         cuda_source=hw.cuda_source,
         kv_mode=_get_arg(args, "-ctk", "q8_0") or "q8_0",
         max_context=max_ctx,
@@ -2237,6 +2284,23 @@ def auto_tune_config(
     changes: list[str] = []
     warnings: list[str] = []
 
+    cfg.pop("_auto_remote", None)
+    cfg.pop("_require_p2p", None)
+    visible = env.get("CUDA_VISIBLE_DEVICES", os.getenv("CUDA_VISIBLE_DEVICES"))
+    if visible is not None:
+        # A native --gpu argument replaces CUDA_VISIBLE_DEVICES before CUDA init.
+        # Keep the caller's access boundary, including when tuning is disabled.
+        _set_arg(args, "--gpu", None)
+        cfg["args"] = args
+        if enabled:
+            hw = copy.copy(hw)
+            hw.gpus = hw.visible_gpus(env)
+            if not hw.gpus:
+                enabled = False
+                warnings.append("Unresolved CUDA visibility mask. Automatic placement disabled.")
+            else:
+                cfg["gpu"] = hw.gpus[0].index
+
     if str(cfg.get("engine_kind") or "").lower() == "llamacpp":
         return _auto_tune_universal_gguf(
             cfg,
@@ -2292,17 +2356,7 @@ def auto_tune_config(
 
     # Pick the primary GPU and optional peer caches before computing tier sizes.
     pref_gpu = cfg.get("gpu")
-    visible = env.get("CUDA_VISIBLE_DEVICES", os.getenv("CUDA_VISIBLE_DEVICES"))
     devices = hw.gpus
-    if visible is not None:
-        first = visible.split(",")[0].strip()
-        devices = [g for g in hw.gpus if first == str(g.index)]
-        if not devices:
-            warnings.append("Unresolved CUDA visibility mask. Keeping the explicit launch configuration.")
-            cfg["auto_tune"] = False
-            result, manual = auto_tune_config(cfg, wizza_root, cfg_path, hw)
-            manual.warnings.extend(warnings)
-            return result, manual
     binary_name = str(cfg.get("exe", "")).lower()
     legacy_codes = {"flashnext-maxwell": (50, 52, 53),
                     "flashnext-legacy": (60, 61, 62, 70, 72)}.get(Path(binary_name).parent.name)
@@ -2319,23 +2373,29 @@ def auto_tune_config(
     if v_gib < 5.5:
         warnings.append("Very little GPU memory available. Free VRAM or choose a smaller model before launch.")
     primary_overflows = v_gib < (hc_vram_need if hc_vram_need > 0.1 else 29.0)
-    if visible is not None:
-        # --gpu overrides the CUDA mask inside the executable. Do not expose hidden devices.
+    placement = {"--peer-device", "--layer-split", "--expert-cache-device1",
+                 "--expert-cache-device2", "--expert-cache-device3"}
+    if placement.intersection(args):
+        # Leave an explicit native layout alone, never append a competing cache.
         peers = []
-        warnings.append("CUDA visibility is externally managed. Automatic peer selection disabled.")
     elif primary.index != 0 or len(hw.gpus) > 1:
-        if peers and cfg.get("multi_gpu", True) is not False and primary_overflows and (not primary.is_uma):
-            gpu_list = ",".join(str(i) for i in [primary.index, *peers])
-            _set_arg(args, "--gpu", gpu_list)
-            for slot_i, _peer in enumerate(peers, start=1):
+        if not (cfg.get("multi_gpu", True) is not False and primary_overflows and not primary.is_uma):
+            peers = []
+        ordered = [primary, *(hw.device(i) for i in peers)]
+        if visible is None:
+            _set_arg(args, "--gpu", ",".join(g.uuid or str(g.index) for g in ordered))
+        elif len(hw.gpus) > 1:
+            # Reorder only inside the original mask, using stable physical UUIDs.
+            env["CUDA_VISIBLE_DEVICES"] = ",".join(g.uuid or str(g.index) for g in ordered)
+        if peers:
+            for slot_i in range(1, len(peers) + 1):
                 _set_arg(args, f"--expert-cache-device{slot_i}", "auto")
             _set_arg(args, "--remote-expert-opt", "")
-            peer_vram = sum(g.vram_total_gib for g in hw.gpus if g.index in peers)
+            peer_vram = sum(g.vram_total_gib for g in ordered[1:])
             changes.append(f"Multi-GPU: +{len(peers)} peer cache GPU(s) (+{peer_vram:.0f} GiB VRAM)")
+            cfg["_auto_remote"] = True
         else:
-            _set_arg(args, "--gpu", str(primary.index))
             changes.append(f"Primary GPU auto-selected -> GPU #{primary.index} ({primary.name})")
-            peers = []
     else:
         peers = []
 
@@ -2928,6 +2988,7 @@ def auto_tune_config(
         arch_tier=arch_tier,
         primary_gpu_index=primary.index,
         multi_gpu_indices=peers,
+        gpu_transport="Remote Cache" if peers else ("manual" if placement.intersection(args) else "single"),
         pool_workers=int(_get_arg(args, "--pool-workers", "0") or 0) or None,
         calibration=calibration,
         adaptive_draft=env.get("WIZZA_DF2_ADAPTIVE") == "1",
@@ -2986,7 +3047,7 @@ def _cli_main(argv: list[str] | None = None) -> int:
     import json
 
     root = Path(__file__).resolve().parents[1]
-    ap = argparse.ArgumentParser(description="Wizza Engine v2.5.10 — Smart Auto-Hardware Tuner Diagnostic")
+    ap = argparse.ArgumentParser(description="Wizza Engine v2.5.13 — Smart Auto-Hardware Tuner Diagnostic")
     ap.add_argument("--config", default=str(root / "config" / "wizza-qwen4-turbo.json"))
     ap.add_argument("--json", action="store_true", help="Print structured JSON report")
     ap.add_argument("--summary", action="store_true", help="Print compact 2-line hardware summary for CMD menu")

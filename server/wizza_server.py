@@ -1,5 +1,5 @@
 """
-WIZZA ENGINE v2.5.10 — STANDALONE HYPERCORE GATEWAY & STUDIO SERVER
+WIZZA ENGINE v2.5.13 — STANDALONE HYPERCORE GATEWAY & STUDIO SERVER
 ================================================================
 100% Pure Wizza Python Server (stdlib + regex + jinja2).
 Zero dependency on external control packages or AppData runtimes.
@@ -459,9 +459,11 @@ def _print_wizza_banner(cfg_path: Path, cfg: dict[str, Any], host: str, port: in
             if float(prior or 0) > 0
             else "100% Lossless Exact Router"
         )
+    if cfg.get("_df2_quant"):
+        drafter_desc = cfg["drafter_label"]
     preset_tag = "MUSE GLIMMER" if is_muse else cfg_path.stem.upper()
     backend = dense_label(cfg).upper() if is_muse else ("GGUF" if is_universal else "HYPERCORE")
-    sub = f"  [ WIZZA ENGINE v2.5.10 // {backend} // NVIDIA CUDA ]"
+    sub = f"  [ WIZZA ENGINE v2.5.13 // {backend} // NVIDIA CUDA ]"
     model = cfg.get("model_name") or cfg.get("family") or "Local model"
     fields = [
         ("Preset", preset_tag),
@@ -1771,7 +1773,7 @@ class WizzaHTTPHandler(BaseHTTPRequestHandler):
             disp_host = "127.0.0.1" if rt.host in ("0.0.0.0", "::", "") else rt.host
             self._send_json(200, {
                 "status": "online" if rt.engine.loaded else "loading",
-                "engine": str(rt.cfg.get("engine_brand") or "WIZZA ENGINE v2.5.10 — HYPERCORE"),
+                "engine": str(rt.cfg.get("engine_brand") or "WIZZA ENGINE v2.5.13 — HYPERCORE"),
                 "model": rt.model,
                 "aliases": list(rt.aliases),
                 "max_context": rt.engine.max_context,
@@ -2580,7 +2582,7 @@ def apply_context_cap(cfg, report, cap):
 
 def main(argv: list[str] | None = None) -> int:
     use_color = _install_wizza_console()
-    ap = argparse.ArgumentParser(description="Wizza Engine v2.5.10 — Standalone HyperCore Gateway")
+    ap = argparse.ArgumentParser(description="Wizza Engine v2.5.13 — Standalone HyperCore Gateway")
     ap.add_argument("--config", default=str(WIZZA_ROOT / "config" / "wizza-qwen4-hyper.json"))
     ap.add_argument("--model", default=None, help="Auto-route any model name, folder in models/, or .gguf path")
     ap.add_argument("--mode", default="focus", choices=["focus", "hyper", "turbo", "lossless"], help="HyperCore tuning mode when auto-routing qwen4exp")
@@ -2613,6 +2615,9 @@ def main(argv: list[str] | None = None) -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         if sys.platform == "win32":
             probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        else:
+            # Match the HTTP server so a closed connection in TIME_WAIT does not block a restart.
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             probe.bind((host, port))
         except OSError:
@@ -2630,9 +2635,19 @@ def main(argv: list[str] | None = None) -> int:
 
     from wizza_decode_tune import record_load_failure, tune as tune_decode
     untuned = cfg
-    cfg = tune_decode(cfg, raw_cfg, tune_report, WIZZA_ROOT,
-                      lambda msg: print(f"[wizza] {msg}", flush=True))
+    def notify_trial(msg):
+        print(f"[wizza] {msg}", flush=True)
+
+    if cfg.get("_auto_remote"):
+        from wizza_multigpu import tune as tune_link
+        cfg = tune_link(cfg, tune_report, WIZZA_ROOT, notify_trial)
+    else:
+        cfg = tune_decode(cfg, raw_cfg, tune_report, WIZZA_ROOT, notify_trial)
     decode_trial = cfg is not untuned
+    import wizza_native_draft as native_draft
+    before_draft = cfg
+    cfg = native_draft.tune(cfg, raw_cfg, tune_report, WIZZA_ROOT, notify_trial)
+    draft_trial = cfg is not before_draft
     cfg = prepare_dense(cfg, WIZZA_ROOT, tune_report, dense_progress)
     _print_wizza_banner(cfg_path, cfg, host, port, use_color)
     if route_msg and cfg.get("family") != "muse-glimmer":
@@ -2647,8 +2662,16 @@ def main(argv: list[str] | None = None) -> int:
             break
         except Exception as exc:
             rt.shutdown()
+            if draft_trial:
+                native_draft.failed(cfg, tune_report)
+                draft_trial = False
+                cfg = before_draft
+                print(f"[wizza] DFlash2 trial failed ({exc}), restoring prior draft", flush=True)
+                continue
             if decode_trial:
                 record_load_failure(cfg, tune_report)
+                if cfg.get("_require_p2p"):
+                    tune_report.gpu_transport = "Remote Cache"
                 decode_trial = False
                 cfg = untuned
                 tune_report.warnings.append("RTX decode startup failed. Restored hardware plan.")

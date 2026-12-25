@@ -70,7 +70,10 @@ def runtime(root, hw):
     devices = hw.gpus if hw else []
     mask = os.getenv("CUDA_VISIBLE_DEVICES")
     if mask is not None:
-        devices = [g for g in devices if str(g.index) == mask.split(",")[0].strip()]
+        if hasattr(hw, "visible_gpus"):
+            devices = hw.visible_gpus()
+        else:
+            devices = [g for g in devices if str(g.index) in mask.split(",")]
     if devices and all(0 < g.cc < 75 for g in devices):
         maxwell = root / "bin/flashnext-maxwell" / name
         legacy = root / "bin/flashnext-legacy" / name
@@ -91,7 +94,7 @@ def select_target(root, primary, hw, layout=None):
         return exe, inspect_target(root, primary, exe=exe, layout=layout)
     except gguf.Unsupported:
         alt = exe.with_name('wizza-flashnext-allbits' + exe.suffix)
-        if (hw is not None and not gguf.rtx_visible(hw)) or not alt.is_file():
+        if (hw is not None and not gguf.rtx_visible(hw, flash=True)) or not alt.is_file():
             raise
         return alt, inspect_target(root, primary, exe=alt, layout=layout)
 
@@ -108,6 +111,8 @@ def inspect_target(root, primary, *, exe=None, layout=None):
         raise gguf.Unsupported("Incompatible Flash Next geometry")
     tensors = {t.name: t for part in parts for t in part.tensors}
     pairs = set()
+    if gguf.pack.side_scales(tensors):
+        raise gguf.Unsupported("External expert scales require the GGUF backend")
     for layer in range(48):
         gate, up, down = (tensors.get(f"blk.{layer}.ffn_{kind}_exps.weight")
                           for kind in ("gate", "up", "down"))
@@ -118,7 +123,7 @@ def inspect_target(root, primary, *, exe=None, layout=None):
             fmt = gguf.pack.GGML_TYPES.get(proj.type_id)
             if not fmt or width % fmt[1]:
                 raise gguf.Unsupported(f"Invalid {proj.type_name} block alignment for {proj.name} (width {width})")
-        gu = gguf.pack.gu_format(gate.type_id, up.type_id)
+        gu = gguf.pack.gu_format(gate.type_id, up.type_id, down.type_id)
         if gu < 0:
             raise gguf.Unsupported(f"Unsupported Flash Next gate/up at layer {layer}")
         pairs.add((gu, down.type_id, 2560, 640))

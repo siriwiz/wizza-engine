@@ -10,6 +10,8 @@ import platform
 import re
 import shutil
 import struct
+import subprocess
+import wizza_dense_rtx as rtx
 import sys
 import tempfile
 import time
@@ -206,7 +208,7 @@ def native_worker(cfg, root, report, spec, *, allow_build=False, notify=print):
         return None
     if (os.getenv("WIZZA_DENSE_V2") == "0" or os.getenv("WIZZA_DENSE_PACK") == "0"
             or os.getenv("WIZZA_DENSE_RUNTIME") == "portable" or not cfg.get("dense_autopack", True)
-            or not report.enabled or report.multi_gpu_indices or not NATIVE_TYPES.intersection(spec.dense_types)):
+            or not report.enabled or not (NATIVE_TYPES | rtx.PLAIN).intersection(spec.dense_types)):
         return None
     gpu = report.hardware.device(report.primary_gpu_index)
     if not gpu or gpu.cc < 75:
@@ -220,7 +222,9 @@ def native_worker(cfg, root, report, spec, *, allow_build=False, notify=print):
         return None
     # Workers can be installed under any name. Only the qualified, shape-independent
     # layout is eligible. Never borrow a worker from another SM or another host ABI.
-    for manifest in sorted((root / "bin").glob("*/manifest.json")):
+    use_legacy = (not report.multi_gpu_indices and NATIVE_TYPES.intersection(spec.dense_types)
+                  and os.getenv("WIZZA_DENSE_RUNTIME") != "rtx")
+    for manifest in (sorted((root / "bin").glob("*/manifest.json")) if use_legacy else []):
         try:
             metadata = json.loads(manifest.read_bytes())
             if (not isinstance(metadata, dict) or metadata.get("cc") != gpu.cc
@@ -231,7 +235,17 @@ def native_worker(cfg, root, report, spec, *, allow_build=False, notify=print):
         worker = _qualified_worker(cfg, report, gpu, name, manifest.parent, metadata, mode)
         if worker:
             return worker
-    if allow_build:
+    folder = root / "bin/muse-rtx-v2"
+    manifest = folder / "manifest.json"
+    if sys.platform == "win32" and manifest.is_file():
+        try:
+            metadata = json.loads(manifest.read_bytes())
+            return _qualified_worker(cfg, report, gpu, name, folder, metadata, mode, root=root,
+                                     shared=True, spec=spec, notify=notify)
+        except (ValueError, OSError, TypeError, KeyError, IndexError, subprocess.SubprocessError) as exc:
+            report.warnings.append(f"Muse RTX validation failed ({exc}). Using portable CUDA.")
+            return None
+    if allow_build and use_legacy:
         from wizza_dense_build import try_local_build
         if try_local_build(root, gpu, report, notify):
             return native_worker(cfg, root, report, spec)
@@ -246,25 +260,31 @@ def _windows_cpu_supports(isa):
     return bool(feature and ctypes.windll.kernel32.IsProcessorFeaturePresent(feature))
 
 
-def _qualified_worker(cfg, report, gpu, name, folder, m, mode):
+def _qualified_worker(cfg, report, gpu, name, folder, m, mode, *, root=None, shared=False, spec=None, notify=print):
     if not folder.is_dir():
         return None
     try:
-        if (m["layout"] != "dense-stripes-v2" or m["cc"] != gpu.cc or m["system"] != sys.platform
-                or m["machine"] != platform.machine().lower() or m["tested"] is not True
+        if (m["layout"] != "dense-stripes-v2" or m["system"] != sys.platform
+                or m["machine"] != platform.machine().lower()
                 or m["commit"] != "414ec44fc9d2cb3577891a0d00d0991860e3f0bf"
-                or m["qualification"]["graph_cases"] != 220 or len(m["qualification"]["types"]) != 22):
+                or not shared and (m["cc"] != gpu.cc or m["tested"] is not True
+                    or m["qualification"]["graph_cases"] != 220 or len(m["qualification"]["types"]) != 22)):
             raise ValueError("incompatible build or missing GPU qualification")
         if sys.platform == "win32" and m.get("cpu_isa") and not _windows_cpu_supports(m["cpu_isa"]):
             raise ValueError("CPU does not support " + str(m["cpu_isa"]))
         hashes = m["sha256"]
+        if shared and (m.get("targets") != list(rtx.TARGETS) or m.get("qualification") != "on-device-v1"
+                       or "wizza-dense-check.exe" not in hashes or m.get("auto_layout") is not True):
+            raise ValueError("invalid RTX worker manifest")
         if name not in hashes or not any("ggml-cuda" in f for f in hashes):
             raise ValueError("missing CUDA worker")
         if sys.platform == "win32" and any(k+".dll" not in hashes for k in (
                 "ggml", "ggml-base", "ggml-cpu", "ggml-cuda", "mtmd", "llama", "llama-common", "llama-server-impl")):
             raise ValueError("incomplete CUDA worker")
         for f, expected in hashes.items():
-            if Path(f).name != f or f in ("", ".", ".."):
+            if shared and f in ("avx2/ggml-cpu.dll", "avx2/llama-server.exe"):
+                pass
+            elif Path(f).name != f or f in ("", ".", ".."):
                 raise ValueError("invalid worker file")
             path = folder / f
             with path.open("rb") as src:
@@ -273,8 +293,15 @@ def _qualified_worker(cfg, report, gpu, name, folder, m, mode):
     except (KeyError, AttributeError, ValueError, TypeError, OSError) as exc:
         report.warnings.append(f"Native Dense v2 unavailable ({exc}), retaining prior route")
         return None
+    if shared:
+        cfg = rtx.device_plan(root, folder, cfg, report, spec, notify)
     env = dict(cfg.get("env") or {}, WIZZA_DENSE_PACK="1", WIZZA_DENSE_V2="1")
     worker = dict(cfg, exe=f"bin/{folder.name}/{name}", env=env, native_dense_v2=True)
+    if shared and {"avx2/ggml-cpu.dll", "avx2/llama-server.exe"} <= hashes.keys() and _windows_cpu_supports("avx2"):
+        # Place the AVX2 spill library beside the small entry point. CUDA and
+        # the remaining libraries come from the same build in the parent.
+        worker.update(exe=f"bin/{folder.name}/avx2/{name}",
+                      lib_dirs=[str(folder.resolve()), *(cfg.get("lib_dirs") or ["bin"])])
     if cfg.get("muse_resident"):
         args = list(cfg["args"])
         adaptive = mode != "fixed"
@@ -340,6 +367,12 @@ def prepare_dense(cfg, root, report, notify=print):
                 gpu = report.hardware.device(report.primary_gpu_index)
                 key = (gpu.name, gpu.cc, gpu.vram_total_mib, str(path), path.stat().st_size,
                        path.stat().st_mtime_ns, native["args"], native["exe"])
+                if "WIZZA_DENSE_TYPE_MASK" in native["env"]:
+                    idx_d = next((i+1 for i,a in enumerate(native["args"]) if a in ("-md", "--model-draft", "--spec-draft-model")), None)
+                    if idx_d is not None:
+                        draft = (root / native["args"][idx_d]).stat()
+                        key += (draft.st_size, draft.st_mtime_ns)
+                    key += (native["env"]["WIZZA_DENSE_TYPE_MASK"], native["env"]["CUDA_VISIBLE_DEVICES"])
                 profile = hashlib.sha256(json.dumps(key).encode()).hexdigest()
                 native["muse_probe_profile"] = str(root / "cache/muse" / (profile + ".json"))
             report.drafter_label = native.get("drafter_label", report.drafter_label)
@@ -348,7 +381,8 @@ def prepare_dense(cfg, root, report, notify=print):
                 width = native["args"][native["args"].index("--spec-draft-n-max") + 1]
                 report.gdn_tc_label = re.sub(r"n-max=\d+", "n-max=" + width, report.gdn_tc_label)
                 report.changes[:] = [re.sub(r"n-max=\d+", "n-max=" + width, line) for line in report.changes]
-            notify(f"Muse Dense v2 · {native['exe']} · GPU pack enabled for eligible projections")
+            layout = "standard layout" if native["env"].get("WIZZA_DENSE_TYPE_MASK") == "0" else "eligible GPU projections packed"
+            notify(f"Muse Dense v2 · {native['exe']} · {layout}")
             return native
     cfg = select_worker(cfg, root, report)
     if os.getenv("WIZZA_MUSE_MODE", "").lower() == "stock":

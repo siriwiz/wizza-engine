@@ -1,5 +1,5 @@
 """
-WIZZA ENGINE v2.5.10 — UNIFIED MODEL AUTO-ROUTER & ZERO-CONFIG AUTO-PACKER
+WIZZA ENGINE v2.5.13 — UNIFIED MODEL AUTO-ROUTER & ZERO-CONFIG AUTO-PACKER
 =======================================================================
 Drop ANY `.gguf` model into `models/` (or pass any external path via
 `WIZZA.cmd run <path>` / `WIZZA.cmd <path>` / `wizza_server.py --model <path>`).
@@ -408,7 +408,7 @@ def _muse_primary(root: Path, hw: HardwareProfile) -> Path:
         candidates.append((spec.total_gib, path))
     if not candidates:
         raise FileNotFoundError("No complete Muse Glimmer GGUF found in models/.")
-    free = max((g.vram_free_gib for g in hw.gpus), default=0)
+    free = max((g.vram_free_gib for g in hw.visible_gpus()), default=0)
     fits = [item for item in candidates if item[0] <= free]
     return min(fits or candidates, key=lambda x: (-x[0] if fits else x[0], str(x[1])))[1]
 
@@ -608,7 +608,7 @@ def build_auto_config(
                 flash_cfg.update(model_name="wizza/" + chosen.key,
                                  aliases=[chosen.key, chosen.title, "gpt-4o", "claude-3-7-sonnet-latest"],
                                  log=f"logs/wizza-{chosen.key}.log",
-                                 engine_brand="WIZZA ENGINE v2.5.10 — QWEN3.8 FLASH NEXT")
+                                 engine_brand="WIZZA ENGINE v2.5.13 — QWEN3.8 FLASH NEXT")
             flash_cfg["_auto_ada"] = True
             return flash_cfg, flash_template, "Flash Next DFlash2 Q4 (verified)" + pack_note
         except q4.Unsupported as exc:
@@ -661,7 +661,6 @@ def build_auto_config(
             "WIZZA_QFUSE": "0",
             "WIZZA_ROUTE_WIN": "1",
             "WIZZA_DF2_INDEXED_HEAD": "1",
-            "WIZZA_DF2_CB_HOST": "1",
             "WIZZA_DF2_CB_PRUNED_VRAM": "1",
             "WIZZA_DF2_CTX_ROWS": "1024",
             "WIZZA_PREFILL_WARM_CACHE": "1",
@@ -755,7 +754,7 @@ def build_auto_config(
                        WIZZA_TOPP_ENERGY="0", WIZZA_TOPP_COALESCE="0")
         tok_dir = chosen.pack_dir / "tokenizer"
         cfg = {
-            "engine_brand": f"WIZZA ENGINE v2.5.10 — HYPERCORE ({chosen.title})" + (" DFLASH2" if has_df2 else ""),
+            "engine_brand": f"WIZZA ENGINE v2.5.13 — HYPERCORE ({chosen.title})" + (" DFLASH2" if has_df2 else ""),
             "exe": exe_rel,
             "auto_tune": True,
             "lib_dirs": ["bin"],
@@ -821,9 +820,18 @@ def build_auto_config(
     drafter_lbl = "Universal GGUF · CUDA FlashAttn"
     # Auto-wire DFlash-2 `.gguf` assistant (block-diffusion speculative decoding) if present in the folder
     if chosen.arch == "muse-glimmer":
-        if chosen.dflash2_path is None:
-            free = max((g.vram_free_gib for g in hw.gpus), default=0)
-            chosen.dflash2_path = find_dflash2(chosen.primary_gguf, wizza_root, available_gib=free)
+        override = os.getenv("WIZZA_MUSE_DRAFT", "").strip()
+        if override:
+            from wizza_dflash_match import compatible
+            explicit = (wizza_root / override).resolve()
+            if (not explicit.is_file() or explicit.suffix.lower() != ".gguf"
+                    or not compatible(inspect_gguf_spec(chosen.primary_gguf), inspect_gguf_spec(explicit))):
+                raise ValueError("WIZZA_MUSE_DRAFT requires a compatible local Muse DFlash2 GGUF")
+            chosen.dflash2_path = explicit
+        elif (chosen.dflash2_path is None or
+              0 < inspect_gguf_spec(chosen.dflash2_path).context_length < ctx):
+            free = max((g.vram_free_gib for g in hw.visible_gpus()), default=0)
+            chosen.dflash2_path = find_dflash2(chosen.primary_gguf, wizza_root, available_gib=free, context=ctx)
         if chosen.dflash2_path:
             draft = inspect_gguf_spec(chosen.dflash2_path)
             u_args.extend(["-md", _rel_str(chosen.dflash2_path, wizza_root), "-ngld", "99",
@@ -877,7 +885,7 @@ def build_auto_config(
     u_args.append("--no-ui")
 
     cfg = {
-        "engine_brand": f"WIZZA ENGINE v2.5.10 — UNIVERSAL ({chosen.title})",
+        "engine_brand": f"WIZZA ENGINE v2.5.13 — UNIVERSAL ({chosen.title})",
         "engine_kind": "llamacpp",
         "family": chosen.arch,
         "drafter_label": drafter_lbl,
@@ -902,6 +910,8 @@ def build_auto_config(
         "dense_autopack": bool(auto_pack and chosen.arch == "muse-glimmer"),
     }
     if chosen.arch == "muse-glimmer":
+        if chosen.dflash2_path and not override:
+            cfg["muse_auto_draft"] = _rel_str(chosen.dflash2_path, wizza_root)
         if muse_context is not None:
             cfg["muse_context"] = muse_context
         cfg.update(direct_answer_prefill=True, engine_brand=f"WIZZA ENGINE — {chosen.title}")

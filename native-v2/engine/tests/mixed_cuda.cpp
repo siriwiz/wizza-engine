@@ -25,9 +25,98 @@ template<class T> struct Dev {
     ~Dev() { cudaFree(p); }
 };
 void require(bool ok, const char* msg) { if (!ok) throw std::runtime_error(msg); }
-int main() try {
+
+// Execute every ordered raw GGUF pair, including the actual interleaved
+// prefill path. Keep data per role invariant as its partner changes.
+void all_pairs(int n, int m) {
+    std::vector<int> types;
+    for(int s=0;s<64;++s) if(wizza::split_slot(s)) types.push_back(s);
+    require(types.size()==29,"missing GGUF slots");
+    std::vector<float> x(n);
+    for(int i=0;i<n;++i) x[i]=(int(i%19)-9)/16.f;
+    Dev<float> dx(n),dy(n);
+    Dev<unsigned char> act(n/32*36),scratch(native_expert_scratch_bytes(1,m));
+    Dev<uint16_t> pf(2*m*n),one(m*n);
+    Dev<unsigned long long> gp(1);
+    Dev<int> a(3); int arr[]={0,1,1};a.put(arr,3);
+    dx.put(x.data(),n);
+    quantize_q8_1_rows(dx.p,1,n,act.p,nullptr);
+    std::vector<float> seen[2][64];
+    std::vector<uint16_t> interleaved(2*m*n),flat(m*n);
+    int layouts=0, pairs=0;
+    for(int gs:types) for(int us:types) {
+        int g=wizza::slot_type(gs),u=wizza::slot_type(us),id=256+64*gs+us;
+#define WIZZA_ID(I,G,U) if (g==G && u==U) id=I;
+        WIZZA_MIXED_GU(WIZZA_ID)
+#undef WIZZA_ID
+        for(int ds:types) {
+            const int d=wizza::slot_type(ds);
+            const int gu=g==u && g!=40 && d!=40 ? g : id;
+            const bool fits=native_expert_supported(g,d,n,m);
+            require(fits==native_expert_supported(gu,d,n,m),"down alignment");
+            if(!fits) continue;
+            cpu::NativeFmt f{}; std::string why;
+            if(!cpu::native_fmt(gu,d,n,m,f,why))throw std::runtime_error(why);
+            const auto L=native_expert_layout(gu,d,n,m);
+            require(L.up_off==f.up_off && L.down_off==f.down_off && L.bytes==f.bytes &&
+                    !L.tail_off && !f.tail_off && L.bytes==L.down_off+L.d_row*n,
+                    "raw GGUF byte range");
+            ++layouts;
+        }
+        const int d=g==u ? 40 : 8;  // force split even for the diagonal
+        const auto L=native_expert_layout(id,d,n,m);
+        cpu::NativeFmt f{}; std::string why;
+        if(!cpu::native_fmt(id,d,n,m,f,why))throw std::runtime_error(why);
+        printf("raw %d/%d/%d\n",g,u,d);
+        std::vector<unsigned char> b(L.bytes);
+        for(auto [type,lo,hi]: {std::tuple{g,size_t(0),L.up_off},std::tuple{u,L.up_off,L.down_off},
+                                std::tuple{d,L.down_off,L.bytes}}) {
+            size_t stride=type>=144?iq_row_bytes(type,128):q::type_info(type)->bytes;
+            require(stride && (hi-lo)%stride==0,"stride");
+            for(size_t i=lo;i<hi;i+=stride) {
+                for(size_t j=0;j<stride;++j)b[i+j]=1+(i-lo+j)%7;
+                if(type==39)b[i]=117;
+                else if(type!=29 && type!=40){
+                    size_t j=i+((type==11||type==14)?stride-2:type==10?stride-4:0);
+                    b[j]=0;b[j+1]=0x14;
+                }
+            }
+        }
+        std::vector<unsigned char> ca(cpu::kNativeActBytes);
+        cpu::native_quant_act(f,x.data(),ca.data());
+        const void* ap[]={ca.data()}; std::vector<float> ff(m,NAN);float* fp[]={ff.data()};
+        cpu::native_gu_rows(f,b.data(),ap,1,fp,0,m);
+        for(float val:ff)require(std::isfinite(val),"CPU gate/up");
+        Dev<unsigned char> weights(L.bytes);weights.put(b.data(),b.size());
+        unsigned long long ptr=(unsigned long long)weights.p; gp.put(&ptr,1);
+        check(cudaMemset(dy.p,0xff,n*sizeof(float)));
+        check(cudaMemset(scratch.p,0xff,2*m*sizeof(float)));
+        native_expert_grouped(L,gp.p,a.p,a.p+2,a.p,a.p,1,1,act.p,scratch.p,dy.p,nullptr);
+        std::vector<float> vals(n),gu(2*m);
+        dy.get(vals.data(),n);
+        for(float val:vals)require(std::isfinite(val),"CUDA down");
+        check(cudaMemcpy(gu.data(),scratch.p,2*m*sizeof(float),cudaMemcpyDeviceToHost));
+        iq_dequant_gu_f16(id,weights.p,weights.p+L.up_off,m,n,pf.p,nullptr);
+        pf.get(interleaved.data(),interleaved.size());
+        for(int side=0;side<2;++side) {
+            const int type=side?u:g;
+            iq_dequant_f16(type,weights.p+(side?L.up_off:0),m*n,one.p,nullptr);
+            one.get(flat.data(),flat.size());
+            auto& ref=seen[side][side?us:gs];
+            if(ref.empty())ref.assign(gu.begin()+side*m,gu.begin()+(side+1)*m);
+            for(int r=0;r<m;++r){
+                require(std::isfinite(ref[r]) && ref[r]==gu[side*m+r],"CUDA partner changed dot");
+                require(!memcmp(&flat[r*n],&interleaved[(2*r+side)*n],2*n),"interleaved prefill");
+            }
+        }
+        ++pairs;
+    }
+    printf("PASS %d ordered raw gate/up pairs, %d aligned layouts\n",pairs,layouts);
+}
+int main(int argc,char** argv) try {
     constexpr int n=int(wizza::core::kCompiledGeometry.n_embd), m=int(wizza::core::kCompiledGeometry.n_ff);
     setvbuf(stdout,nullptr,_IONBF,0);
+    if(argc==2 && !strcmp(argv[1],"--all-pairs")) { all_pairs(n,m); return 0; }
     int layouts=0, split=0;
     for(int g=0;g<=149;++g) for(int d=0;d<=149;++d) {
         if(!native_expert_supported(g,d,n,m)) continue;

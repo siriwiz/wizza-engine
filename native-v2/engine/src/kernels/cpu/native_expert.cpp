@@ -372,10 +372,11 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
     // are known here, and their rows run on tq_cpu.hpp.
     if (mixed_gu(gu_type)) {
         NativeFmt up;
-        if (!((n_embd == 2048 && n_ff == 512) || (n_embd == 2560 && n_ff == 640)) || d_type == 40 ||
+        if (!((n_embd == 2048 && n_ff == 512) || (n_embd == 2560 && n_ff == 640)) ||
             !native_fmt(gu_role(gu_type, false), d_type, n_embd, n_ff, f, err) ||
             !native_fmt(gu_role(gu_type, true), d_type, n_embd, n_ff, up, err)) return false;
         f.gu_type = gu_type;
+        f.tail_off = 0;  // split IDs point at raw GGUF blocks, no synthetic scale tail
         f.down_off = f.up_off + up.up_off;
         f.bytes = f.down_off + f.d_row * n_embd;
         if (up.gu_act != f.gu_act) f.act_bytes += up.act_bytes;
@@ -537,7 +538,8 @@ void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
     }
     if (act_dump().on) act_dump_record(f.layer, 0, x, f.n_embd);
     if (mixed_gu(f.gu_type)) {
-        const int ua = traits(gu_role(f.gu_type, true)).vec_dot_type;
+        const int ut = gu_role(f.gu_type, true);
+        const int ua = tq_supported(ut) ? kTQ8_0 : traits(ut).vec_dot_type;
         if (ua != f.gu_act)
             traits(ua).from_float(x, (uint8_t*)dst + row_size_of(f.gu_act, f.n_embd), f.n_embd);
     }
@@ -582,6 +584,31 @@ template <NativeArithmetic Arithmetic>
 void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
     if (mixed_gu(f.gu_type)) {
+        const int gt = gu_role(f.gu_type, false), ut = gu_role(f.gu_type, true);
+        if (tq_supported(gt) || tq_supported(ut)) {
+            // Do not index the GGML type table with trellis codes.
+            const int ua = tq_supported(ut) ? kTQ8_0 : traits(ut).vec_dot_type;
+            const size_t ax = ua == f.gu_act ? 0 : row_size_of(f.gu_act, f.n_embd);
+            thread_local std::vector<float> tmp;
+            tmp.resize((size_t) f.n_ff);
+            auto project = [&](int ty, const uint8_t* w, size_t stride, const void* x, float* y) {
+                if (tq_supported(ty)) {
+                    tq_rows(tq_isa(),ty,w,stride,(int)f.n_embd,&x,1,&y,r0,r1);
+                } else {
+                    const Tr dot = traits(ty);
+                    for (int r=r0;r<r1;++r) dot.dot((int)f.n_embd,y+r,w+r*stride,x);
+                }
+            };
+            for (int t=0;t<nt;++t) {
+                project(gt,blob,f.gu_row,act[t],ff[t]);
+                project(ut,blob+f.up_off,(f.down_off-f.up_off)/f.n_ff,(const uint8_t*)act[t]+ax,tmp.data());
+                for(int r=r0;r<r1;++r) {
+                    const float g = ff[t][r];
+                    ff[t][r] = (g / (1.f + std::exp(-g))) * tmp[r];
+                }
+            }
+            return;
+        }
         const Tr dg = traits(gu_role(f.gu_type, false)), du = traits(gu_role(f.gu_type, true));
         const size_t ax = du.vec_dot_type == dg.vec_dot_type ? 0 : row_size_of(f.gu_act, f.n_embd);
         const size_t stride = row_size_of(gu_role(f.gu_type, true), f.n_embd);

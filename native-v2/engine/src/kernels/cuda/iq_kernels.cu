@@ -5932,7 +5932,7 @@ const float* hadamard_device_signs(const float* host, int width) {
 
 bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff) noexcept {
     if (mixed_gu(gu_type))
-        return ((n_embd == 2048 && n_ff == 512) || (n_embd == 2560 && n_ff == 640)) && d_type != 40 &&
+        return ((n_embd == 2048 && n_ff == 512) || (n_embd == 2560 && n_ff == 640)) &&
                native_expert_supported(gu_role(gu_type, false), d_type, n_embd, n_ff) &&
                native_expert_supported(gu_role(gu_type, true), d_type, n_embd, n_ff);
     const int qg = gu_qk(gu_type), qd = d_qk(d_type);
@@ -5954,7 +5954,7 @@ NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd,
     L.bytes = L.down_off + (size_t) n_embd * L.d_row;
     // NVFP4: {s_gate, s_up, s_down, 0} after down (tools/iq_pack.py) whenever any projection is NVFP4; a mixed
     // expert's other projection has 1.0 there, so the kernels below multiply by it unconditionally
-    if (gu_type == 40 || d_type == 40) {
+    if (!mixed_gu(gu_type) && (gu_type == 40 || d_type == 40)) {
         L.tail_off = L.bytes;
         L.bytes += 16;
     }

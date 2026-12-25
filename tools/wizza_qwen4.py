@@ -446,6 +446,11 @@ def _supports(exe, modified, types):
     import subprocess
     if types[0] >= 256 and 'split-gu-v1' not in pack_features(exe):
         return False
+    gu, down = types[:2]
+    if gu >= 200:
+        slots = divmod(gu-256, 64) if gu >= 256 else ()
+        if (down == 40 or any(i == 40 or i >= 48 for i in slots)) and 'split-gu-v2' not in pack_features(exe):
+            return False
     arg = ','.join(map(str, types))
     # Pre-Turing Flash Next binaries use the CUDA libraries in the main bin
     # directory. The capability probe runs before the server sets lib_dirs.
@@ -472,6 +477,8 @@ def expert_support(root, primary, *, exe=None):
         return 'Missing native runtime'
     parts = pack.resolve_shards(primary)
     tensors = {t.name:t for p in parts for t in header(p).tensors}
+    if pack.side_scales(tensors):
+        return "External expert scales require the GGUF backend"
     pairs = set()
     for layer in range(40):
         keys = [f'blk.{layer}.ffn_{kind}_exps.weight' for kind in ('gate','up','down')]
@@ -480,7 +487,7 @@ def expert_support(root, primary, *, exe=None):
         gate, up, down = (tensors[k] for k in keys)
         if gate.dims != (2048,512,256) or up.dims != gate.dims or down.dims != (512,2048,256):
             return 'Unrecognized expert geometry'
-        gu = pack.gu_format(gate.type_id, up.type_id)
+        gu = pack.gu_format(gate.type_id, up.type_id, down.type_id)
         if gu < 0:
             return f'Unsupported mixed gate/up {gate.type_id}/{up.type_id}'
         pairs.add((gu,down.type_id,*gate.dims[:2]))
@@ -535,14 +542,19 @@ def view_source(primary):
     return bool(view_capability(primary))
 
 
-def rtx_visible(hw):
+def rtx_visible(hw, *, flash=False):
     """Only use the RTX side build on a compatible selection of CUDA devices."""
     cards = getattr(hw, 'gpus', ()) or ()
     mask = os.getenv('CUDA_VISIBLE_DEVICES')
     if mask is not None:
-        first = mask.split(',')[0].strip()
-        cards = [g for g in cards if str(g.index) == first]
-    return bool(cards) and all(g.cc in (75, 86, 89, 120) for g in cards)
+        if hasattr(hw, "visible_gpus"):
+            cards = hw.visible_gpus()
+        else:
+            cards = [g for g in cards if str(g.index) in mask.split(",")]
+    # Windows AllBits builds have different cubin sets. A 75 cubin does
+    # not cover SM80, and 86 cannot cover SM90. Never infer this from a name.
+    targets = (75, 80, 86, 87, 89, 90, 100, 101, 103, 120, 121) if flash else (75, 86, 87, 89, 120, 121)
+    return bool(cards) and all(g.cc in targets for g in cards)
 
 
 def direct_runtime(root, primary, hw):

@@ -173,7 +173,10 @@ class AutoTest(unittest.TestCase):
         ids = {q.pack.gu_format(g,u) for g in q.pack.SPLIT_ROLES for u in q.pack.SPLIT_ROLES}
         self.assertEqual(len(ids), len(q.pack.SPLIT_ROLES)**2)
         self.assertNotIn(-1, ids)
-        for invalid in ((40,8),(8,40),(144,8),(999,999)):
+        self.assertEqual(len(ids), 841)
+        self.assertEqual(q.pack.gu_format(144,8), 256 + 48*64 + 8)
+        self.assertEqual(q.pack.gu_format(8,8,40), 256 + 8*64 + 8)
+        for invalid in ((43,8),(8,43),(150,8),(999,999)):
             self.assertEqual(q.pack.gu_format(*invalid), -1)
 
     def test_mixed_runtime_probe(self):
