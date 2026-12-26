@@ -1733,9 +1733,12 @@ class WizzaHTTPHandler(BaseHTTPRequestHandler):
                 f"[wizza] {time.strftime('%H:%M:%S')}  GET     /v1/models  -> 200 (1 model)",
                 flush=True,
             )
+            ctx = rt.engine.max_context
             self._send_json(200, {
                 "object": "list",
-                "data": [{"id": rt.model, "object": "model", "created": now, "owned_by": "wizza-hypercore"}],
+                "data": [{"id": rt.model, "object": "model", "created": now, "owned_by": "wizza-hypercore",
+                          "max_model_len": ctx, "context_length": ctx,
+                          "max_context_length": ctx, "meta": {"n_ctx": ctx}}],
             })
             return
 
