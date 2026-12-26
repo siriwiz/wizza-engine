@@ -1,0 +1,5 @@
+# Python dependencies for the server and the offline checks in tools/.
+jinja2
+numpy
+pillow
+regex

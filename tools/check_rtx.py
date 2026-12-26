@@ -14,7 +14,7 @@ class RTX(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        self.root = Path(tmp.name).resolve()
         self.cfg = json.loads((ROOT / "config/wizza-qwen4-focus.json").read_text("utf-8-sig"))
         self.args = self.cfg["args"]
         self.pack = self.root / "models/test/pack"
