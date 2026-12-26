@@ -1,5 +1,5 @@
 {
-  "engine_brand": "WIZZA ENGINE v2.5.14 — MISTRAL 5 NANO (95B-A7B IQ2_XXS · IN-GRAPH MoE CACHE)",
+  "engine_brand": "WIZZA ENGINE v2.5.15 — MISTRAL 5 NANO (95B-A7B IQ2_XXS · IN-GRAPH MoE CACHE)",
   "engine_kind": "llamacpp",
   "family": "nemochonk",
   "drafter_label": "In-Graph GPU MoE Cache + Pinned DMA + N-Gram",

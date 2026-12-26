@@ -26,8 +26,8 @@ def stage(out, build, cuda, wheels):
     out.mkdir(parents=True, exist_ok=False)
     (out / "models").mkdir()
     for pattern in ("LICENSE", "README.md", "start-wizza-linux.sh", "docs/release-2.5.11.md",
-                    "docs/release-2.5.13.md", "docs/release-2.5.14.md", "docs/vision-notices.txt",
-                    "tools/setup_studio_files.py", "tools/check_quality.py", "tools/check_model_list.py", "tools/check_2514.py", "native-v2/AUTO-PACK-RTX.md",
+                    "docs/release-2.5.13.md", "docs/release-2.5.14.md", "docs/release-2.5.15.md", "docs/vision-notices.txt",
+                    "tools/setup_studio_files.py", "tools/check_quality.py", "tools/check_model_list.py", "tools/check_2514.py", "tools/check_worker_tune.py", "native-v2/AUTO-PACK-RTX.md",
                     "config/wizza-qwen*.json", "tools/wizza*.py", "server/wizza*.py",
                     "web/*.css", "web/*.js", "web/*.html", "web/*.svg", "web/*.woff2",
                     "web/*.png", "web/chat-licenses.txt", "web/comparison.json"):

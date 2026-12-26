@@ -8,8 +8,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/siriwiz/wizza-engine/releases/tag/v2.5.14"><img src="https://img.shields.io/badge/Release-v2.5.14-BEFF39?style=for-the-badge&amp;labelColor=141614&amp;logo=github&amp;logoColor=BEFF39" alt="Release v2.5.14"></a>
-  <a href="https://github.com/siriwiz/wizza-engine/releases/download/v2.5.14/wizza-engine-v2.5.14-windows-x64.7z"><img src="https://img.shields.io/badge/Windows-CUDA%2012-DEF7A8?style=for-the-badge&amp;labelColor=141614&amp;logo=nvidia&amp;logoColor=DEF7A8" alt="Windows CUDA 12"></a>
+  <a href="https://github.com/siriwiz/wizza-engine/releases/tag/v2.5.15"><img src="https://img.shields.io/badge/Release-v2.5.15-BEFF39?style=for-the-badge&amp;labelColor=141614&amp;logo=github&amp;logoColor=BEFF39" alt="Release v2.5.15"></a>
+  <a href="https://github.com/siriwiz/wizza-engine/releases/download/v2.5.15/wizza-engine-v2.5.15-windows-x64.7z"><img src="https://img.shields.io/badge/Windows-CUDA%2012-DEF7A8?style=for-the-badge&amp;labelColor=141614&amp;logo=nvidia&amp;logoColor=DEF7A8" alt="Windows CUDA 12"></a>
   <a href="https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF"><img src="https://img.shields.io/badge/Qwen4-AtomicChat-FFDC66?style=for-the-badge&amp;labelColor=141614&amp;logo=huggingface&amp;logoColor=FFDC66" alt="Qwen4 on AtomicChat"></a>
   <br>
   <a href="docs/hardware-tuning.md"><img src="https://img.shields.io/badge/AutoTune-Built%20in-BEFF39?style=for-the-badge&amp;labelColor=141614" alt="AutoTune Built in"></a>
@@ -19,11 +19,11 @@
 
 ## Wizza Desktop for Windows
 
-Version 2.5.14 improves Qwen4 image support and RTX AutoTune, adds optional reasoning budgets and includes vision support on Linux. First launch can take several minutes.
+Wizza Engine 2.5.15 compares Direct and Allbits for Qwen4 and Flash Next on compatible single-GPU RTX setups. AutoTune checks reference answers and speed, then saves its choice. First launch can take several minutes.
 
-[Download Wizza Engine v2.5.14 with Desktop](https://github.com/siriwiz/wizza-engine/releases/download/v2.5.14/wizza-engine-v2.5.14-windows-x64.7z) · [What’s new](docs/release-2.5.14.md) · [Setup](#installation)
+[Download Wizza Engine v2.5.15 with Desktop](https://github.com/siriwiz/wizza-engine/releases/download/v2.5.15/wizza-engine-v2.5.15-windows-x64.7z) · [What’s new](docs/release-2.5.15.md) · [Setup](#installation)
 
-[Linux x86-64 server with DFlash2](https://github.com/siriwiz/wizza-engine/releases/download/v2.5.14/wizza-engine-v2.5.14-linux-x64.tar.gz) · [Linux instructions](#installation)
+[Linux x86-64 server with DFlash2](https://github.com/siriwiz/wizza-engine/releases/download/v2.5.15/wizza-engine-v2.5.15-linux-x64.tar.gz) · [Linux instructions](#installation)
 
 Choose a model, start the engine and chat in one window. Open **Telemetry** beside a reply to see prefill speed, decode speed and free VRAM. The sliders in the header open per-model settings.
 
@@ -46,7 +46,7 @@ For OpenCode on a trusted LAN, open **Settings > Connection**, generate a key an
 
 The Windows setup below requires Windows 10 or 11 (64-bit), an NVIDIA GPU with a current driver and 50 GB of free space.
 
-**1. Download [Wizza for Windows](https://github.com/siriwiz/wizza-engine/releases/download/v2.5.14/wizza-engine-v2.5.14-windows-x64.7z)**
+**1. Download [Wizza for Windows](https://github.com/siriwiz/wizza-engine/releases/download/v2.5.15/wizza-engine-v2.5.15-windows-x64.7z)**
 
 Extract the archive with [7-Zip](https://www.7-zip.org/) into a writable folder. Keep the extracted folders together. The Windows download includes CUDA and separate offline DFlash2 helpers for Qwen4 and Flash Next.
 
@@ -110,7 +110,7 @@ Fast can use Q8 KV to save GPU memory. Answers may differ.
 <details>
 <summary>Linux installation</summary>
 
-Extract `wizza-engine-v2.5.14-linux-x64.tar.gz` and open its directory. Run `sha256sum -c SHA256SUMS` before starting. Use a current NVIDIA driver, Python 3.12 or 3.14 and the matching `python3-venv`. The package includes CUDA runtime libraries, offline Python wheels and separate Qwen4 and Flash Next DFlash2 helpers. Supply your own model shards. Start the local API and Studio with
+Extract `wizza-engine-v2.5.15-linux-x64.tar.gz` and open its directory. Run `sha256sum -c SHA256SUMS` before starting. Use a current NVIDIA driver, Python 3.12 or 3.14 and the matching `python3-venv`. The package includes CUDA runtime libraries, offline Python wheels and separate Qwen4 and Flash Next DFlash2 helpers. Supply your own model shards. Start the local API and Studio with
 
 ```bash
 bash start-wizza-linux.sh models/qwen4-35b-a3b-iq4-xs-atomic --mode focus
@@ -125,7 +125,7 @@ The source tree excludes the trained drafter archives. Copy `bin/qwen4-dflash2-v
 With Git, Python 3.10+, CMake, Ninja and the NVIDIA CUDA Toolkit installed, run the following commands.
 
 ```bash
-git clone --depth 1 --branch v2.5.14 https://github.com/siriwiz/wizza-engine.git
+git clone --depth 1 --branch v2.5.15 https://github.com/siriwiz/wizza-engine.git
 cd wizza-engine
 python3 -m venv .venv
 source .venv/bin/activate

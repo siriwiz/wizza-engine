@@ -136,7 +136,7 @@ class RTX(unittest.TestCase):
         native.touch()
         tune._set_arg(self.args, "--native", str(native))
         with patch("wizza_router.verified_allbits", return_value="bin/wizza-engine-allbits"):
-            self.assertEqual(self.plan()["exe"], "bin/wizza-engine-allbits")
+            self.assertEqual(self.plan()["exe"], self.cfg["exe"])  # Decision deferred until the paired probe
 
 
 if __name__ == "__main__":

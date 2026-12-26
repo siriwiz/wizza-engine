@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Wizza Engine v2.5.14 · headless Linux API and Studio
+# Wizza Engine v2.5.15 · headless Linux API and Studio
 set -euo pipefail
 cd "$(dirname "$0")"
 TARGET="${1:-hyper}"

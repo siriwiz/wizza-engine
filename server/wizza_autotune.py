@@ -2209,18 +2209,8 @@ def _rtx_plan(cfg, primary, root, changes, warnings, use_calibration):
            ("WIZZA_EXP_MODE", "WIZZA_RTX_EXPERT_TUNE", "WIZZA_DETERMINISTIC",
             "WIZZA_OLD_IQ_MMVQ", "WIZZA_EXPERT_NIBBLE")) or "--deterministic" in args:
         return
-    if mode == "trial":
-        # A filename alone cannot prove support for the current pack.
-        if __package__:
-            from .wizza_router import verified_allbits
-        else:
-            from wizza_router import verified_allbits
-        native = _resolve_model_path(_get_arg(args, "--native"), root)
-        selected = verified_allbits(root, native, False) if native and native.is_file() else None
-        if selected:
-            cfg["exe"] = selected
-        changes.append(f"RTX trial · integrated expert probe requested on {Path(cfg['exe']).name}")
-    # Older workers ignore this flag. Auto keeps the measured, format-checked route.
+    # The server compares complete workers after final placement and draft selection.
+    # The layout probe inside Allbits alone cannot select a faster executable.
     env["WIZZA_RTX_EXPERT_TUNE"] = "1"
 
 
@@ -3067,7 +3057,7 @@ def _cli_main(argv: list[str] | None = None) -> int:
     import json
 
     root = Path(__file__).resolve().parents[1]
-    ap = argparse.ArgumentParser(description="Wizza Engine v2.5.14 — Smart Auto-Hardware Tuner Diagnostic")
+    ap = argparse.ArgumentParser(description="Wizza Engine v2.5.15 — Smart Auto-Hardware Tuner Diagnostic")
     ap.add_argument("--config", default=str(root / "config" / "wizza-qwen4-turbo.json"))
     ap.add_argument("--json", action="store_true", help="Print structured JSON report")
     ap.add_argument("--summary", action="store_true", help="Print compact 2-line hardware summary for CMD menu")
