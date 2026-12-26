@@ -128,7 +128,7 @@ def calibration():
 if __name__=="__main__":
     with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, WIZZA_AUTOTUNE="1"):
         os.environ.pop("CUDA_VISIBLE_DEVICES",None)
-        root = Path(tmp)
+        root = Path(tmp).resolve()
         (root/"manifest.json").write_text("{}")
         matrix(root)
         dual(root)

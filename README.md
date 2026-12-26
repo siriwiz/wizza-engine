@@ -138,3 +138,14 @@ bash start-wizza-linux.sh models/qwen4-35b-a3b-iq4-xs-atomic
 Open [localhost:8090](http://127.0.0.1:8090/) once the engine is ready.
 
 </details>
+
+### Offline checks
+
+The hardware-independent checks in `tools/check_*.py` run without a GPU or model files:
+
+```bash
+python -m pip install -r requirements.txt
+python tools/run_checks.py
+```
+
+Scripts that need a live server, a GPU, a GGUF file or Playwright are listed as skipped; run those directly when the required setup is available.
