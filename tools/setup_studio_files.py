@@ -1,6 +1,8 @@
 """Install only the matching Qwen4 projector. Called by Studio on the first image."""
 from pathlib import Path
 import hashlib
+import os
+import uuid
 import subprocess
 import sys
 
@@ -27,22 +29,26 @@ def run(*args):
 def install():
     encoder = "strata-vision.exe" if sys.platform == "win32" else "strata-vision"
     if not any((loc / encoder).is_file() for loc in (root / "bin", vision)):
-        sys.exit("Missing CPU vision encoder. Extract the Windows x64 .7z from the GitHub release.")
+        sys.exit("Missing CPU vision encoder. Restore the matching Wizza Windows or Linux runtime.")
     vision.mkdir(exist_ok=True, parents=True)
-    if not projector.exists():
+    if not projector.exists() or checksum(projector) != digest:
         part = projector.with_suffix(".gguf.part")
         print("Fetching AtomicChat's F16 Qwen4 projector (899 MB).", flush=True)
         if part.exists() and part.stat().st_size >= 899283104 and checksum(part) != digest:
-            part.replace(part.with_suffix(".invalid"))
+            part.rename(part.with_suffix(".invalid-" + uuid.uuid4().hex))
         if not part.exists() or checksum(part) != digest:
             run("curl.exe" if sys.platform == "win32" else "curl", "--disable", "-fsSL", "--proto", "=https",
                 "--connect-timeout", "20", "--max-time", "900", "--retry", "2", "-C", "-", "-o", part,
                 f"https://huggingface.co/{repo}/resolve/{revision}/{projector.name}")
         if checksum(part) != digest:
-            sys.exit("Projector verification failed. Move the .gguf.part file aside and retry.")
-        part.rename(projector)
-    elif checksum(projector) != digest:
-        sys.exit(f"Unexpected checksum, leaving {projector} untouched.")
+            part.rename(part.with_suffix(".invalid-" + uuid.uuid4().hex))
+            sys.exit("Projector verification failed. Invalid part retained. Retry to download from scratch.")
+        if projector.exists():
+            # Preserve the original until the replacement is verified, then
+            # keep a unique backup alongside it, even if replacement fails.
+            backup = projector.with_suffix(".gguf.invalid-" + uuid.uuid4().hex)
+            os.link(projector, backup)
+        part.replace(projector)
     print("Qwen4 projector ready.", flush=True)
 
 

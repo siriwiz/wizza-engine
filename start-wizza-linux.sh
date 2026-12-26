@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Wizza Engine v2.5.13 · headless Linux API and Studio
+# Wizza Engine v2.5.14 · headless Linux API and Studio
 set -euo pipefail
 cd "$(dirname "$0")"
 TARGET="${1:-hyper}"
@@ -22,9 +22,10 @@ if [[ -d bin/wheels ]]; then
     echo "Use a fresh runtime directory with CPython 3.12 or 3.14 and the matching venv package." >&2
     exit 1
   fi
-  if ! "$PY" -c 'import jinja2, numpy, regex' 2>/dev/null; then
-    "$PY" -m pip install --no-index --find-links=bin/wheels jinja2 numpy regex
+  if ! "$PY" -c 'import jinja2, numpy, regex; from PIL import Image, ImageOps' 2>/dev/null; then
+    "$PY" -m pip install --no-index --find-links=bin/wheels jinja2 numpy regex pillow
   fi
+  if [[ -f bin/strata-vision && ! -x bin/strata-vision ]]; then chmod u+x bin/strata-vision; fi
   for file in wizza-engine wizza-flashnext qwen4-dflash2-v1.zip flashnext-dflash2-v1.zip; do
     [[ -s bin/$file ]] || { echo "Incomplete Linux runtime. Missing bin/$file" >&2; exit 1; }
   done

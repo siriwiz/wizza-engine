@@ -135,6 +135,8 @@ class BudgetTests(unittest.TestCase):
         self.assertEqual(self.chat([5, 6], [7, 99], limit=131072, context=58, requested_thinking_budget=2), "Y")
         self.assertEqual(self.calls[0], ([1, 2], 48, 2))
         self.assertEqual(self.calls[1][1], 43)
+        self.assertEqual(server._completion_details(self.done),
+                         {"reasoning_tokens": 2, "server_inserted_tokens": 3})
         with self.assertRaises(server.EngineError):
             self.chat([], context=10)
 

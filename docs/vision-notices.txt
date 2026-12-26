@@ -1,4 +1,4 @@
-Windows CPU encoder, bin/strata-vision.exe
+Windows and Linux CPU encoders, bin/strata-vision.exe and bin/strata-vision
 Built from Atomic Engine v0.1.66-r7, terminal/tools/vision (portable AVX2).
 
 MIT License

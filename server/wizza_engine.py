@@ -1,5 +1,5 @@
 """
-WIZZA ENGINE v2.5.13 — NATIVE PROCESS BRIDGE, NVML TELEMETRY & LOG PARSER
+WIZZA ENGINE v2.5.14 — NATIVE PROCESS BRIDGE, NVML TELEMETRY & LOG PARSER
 ======================================================================
 100% pure Wizza implementation using Python stdlib + ctypes (nvml.dll / kernel32.dll).
 Zero dependency on external control packages.
@@ -35,7 +35,7 @@ else:
 # Zero-dependency Windows System & NVIDIA NVML Telemetry
 # ---------------------------------------------------------------------------
 class WizzaWinSys:
-    """Lightweight Windows CPU & RAM telemetry via kernel32.dll."""
+    """Lightweight CPU and RAM telemetry via kernel32 or Linux procfs."""
 
     class _MEMSTAT(ctypes.Structure):
         _fields_ = [
@@ -60,7 +60,34 @@ class WizzaWinSys:
         self._lock = threading.Lock()
 
     def read(self) -> dict[str, Any]:
-        out: dict[str, Any] = {"cpu_pct": self._last_cpu, "ram_used_gib": 0.0, "ram_total_gib": 64.0, "ram_pct": 0.0}
+        out: dict[str, Any] = {"cpu_pct": self._last_cpu, "ram_used_gib": 0.0, "ram_total_gib": 0.0, "ram_pct": 0.0}
+        if sys.platform.startswith("linux"):
+            try:
+                with open("/proc/meminfo", encoding="ascii") as fh:
+                    info = {k: int(v.split()[0]) for k, v in (line.split(":", 1) for line in fh)
+                            if k in ("MemTotal", "MemAvailable", "MemFree")}
+                total = info["MemTotal"]
+                used = total - (info["MemAvailable"] if "MemAvailable" in info else info["MemFree"])
+                if total > 0 and 0 <= used <= total:
+                    out.update(ram_total_gib=round(total / (1024**2), 2),
+                               ram_used_gib=round(used / (1024**2), 2),
+                               ram_pct=round(100 * used / total, 1))
+            except (OSError, ValueError, IndexError, KeyError):
+                pass
+            try:
+                with self._lock, open("/proc/stat", encoding="ascii") as fh:
+                    fields = list(map(int, fh.readline().split()[1:9]))
+                    # guest and guest_nice are already included in user and nice.
+                    idle, total = fields[3] + fields[4], sum(fields)
+                    delta = total - self._prev_total
+                    if self._prev_total and delta > 0:
+                        busy = 100 * (1 - (idle - self._prev_idle) / delta)
+                        self._last_cpu = round(min(100, max(0, busy)), 1)
+                    self._prev_idle, self._prev_total = idle, total
+                    out["cpu_pct"] = self._last_cpu
+            except (OSError, ValueError, IndexError):
+                pass
+            return out
         if sys.platform != "win32":
             return out
         try:
@@ -969,6 +996,8 @@ class WizzaEngineBridge:
                 keys_str = self._format_sampling_keys(samp)
                 meter = meter or PhaseMeter(thinking_on, -1)
                 keys_str += draft_keys(self, prompt_tail_text, thinking_on, meter.end_id, chosen_draft)
+                if self.cfg.get("drafting") == "none":
+                    draft_lbl = "Native target only"
                 if thinking_on and thinking_limit and self.hold_supported and meter.end_id >= 0:
                     # The native verifier bounds its commit at the hold, even within a draft window.
                     # Reaching </think> normally cancels the hold without another prefill.
@@ -1700,6 +1729,7 @@ class WizzaLlamaCppBridge:
         reasoning_effort: Any = None,
         enable_thinking: Any = None,
         stops: list[str] | None = None,
+        requested_thinking_budget: int | None = None,
         cancel_ev: threading.Event | None = None,
     ) -> Iterator[tuple[str, Any]]:
         if not self.loaded:
@@ -1781,6 +1811,8 @@ class WizzaLlamaCppBridge:
             if disable_think:
                 payload["reasoning_budget"] = 0
 
+        if requested_thinking_budget and not disable_think and payload.get("reasoning_budget") != 0:
+            payload["reasoning_budget"] = min(max_tokens, requested_thinking_budget)
         if self._muse:
             # Internal SSE progress keeps long prefills visible and the connection active.
             payload["return_progress"] = True

@@ -128,7 +128,15 @@ class RTX(unittest.TestCase):
         side=path.with_name("wizza-engine-rtx"+path.suffix)
         side.parent.mkdir(parents=True)
         side.touch()
-        self.assertEqual(self.plan()["exe"],side.relative_to(self.root).as_posix())
+        # A stale development file cannot override the selected pack runtime.
+        plan = self.plan()
+        self.assertEqual(plan["exe"], self.cfg["exe"])
+        self.assertEqual(plan["env"].get("WIZZA_RTX_EXPERT_TUNE"), "1")
+        native = self.root / "test.gguf"
+        native.touch()
+        tune._set_arg(self.args, "--native", str(native))
+        with patch("wizza_router.verified_allbits", return_value="bin/wizza-engine-allbits"):
+            self.assertEqual(self.plan()["exe"], "bin/wizza-engine-allbits")
 
 
 if __name__ == "__main__":

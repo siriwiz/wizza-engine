@@ -196,7 +196,7 @@ window.wizzaAttachments = function ({ $, session, local, auth, toast, icon }) {
       };
       const state = await health();
       if (state.images) return;
-      if (!state.vision_setup) throw Error("Choose Qwen4 35B A3B to use images.");
+      if (!state.vision_setup) throw Error(state.vision_error || "Choose Qwen4 35B A3B to use images.");
       const progress = bytes => {
         if (session().id !== chat.id || !list.some(f => f.image && f.busy)) return;
         $("visionProgress").hidden = false;

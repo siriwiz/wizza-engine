@@ -1,6 +1,5 @@
 """Local Qwen4 image embeddings for the native GENI protocol."""
 import base64
-import importlib.util
 from collections import OrderedDict
 from hashlib import sha256
 from contextlib import contextmanager
@@ -19,6 +18,7 @@ DIR = ROOT / "cache" / "vision"
 ENCODER = ROOT / "bin" / ("strata-vision.exe" if os.name == "nt" else "strata-vision")
 if not ENCODER.is_file():
     ENCODER = DIR / ENCODER.name
+sys.path.insert(0, str(ROOT / "tools"))
 # Prefer the bundled readers. Support existing local installs too.
 sys.path.append(str(ROOT / "cache" / "studio-docs"))
 PROJECTOR = DIR / "mmproj-Qwen4-35B-A3B-F16.gguf"
@@ -32,14 +32,69 @@ PROJECTOR_SIZE = 899283104
 _install_lock = threading.Lock()
 
 
+def unavailable_reason(tok):
+    if not ENCODER.is_file() or not os.access(ENCODER, os.X_OK):
+        return f"Missing or non-executable {ENCODER.name}. Restore the vision encoder from the matching Wizza package."
+    try:
+        from PIL import Image, ImageOps
+    except (ImportError, OSError):
+        return "Pillow is unavailable. Restore the bundled Python packages or rerun the Linux launcher."
+    for piece, expected in ((PAD, 248056), ("<|vision_start|>", 248053), ("<|vision_end|>", 248054)):
+        if tok.encode(piece) != [expected]:
+            return f"Incompatible Qwen4 tokenizer. Expected {piece} at ID {expected}. Check the GGUF and rebuild its tokenizer."
+    return ""
+
+
 def available(tok):
-    return (ENCODER.is_file() and importlib.util.find_spec("PIL") is not None
-            and tok.encode(PAD) == [248056])
+    return not unavailable_reason(tok)
+
+
+# Avoid hashing 899 MB on each health poll. Recheck after any replacement.
+_verified = None
+_verify_lock = threading.Lock()
+
+
+_poll_lock = threading.Lock()
+_verifier = None
+
+
+def _signature():
+    try:
+        stat = PROJECTOR.stat()
+        if stat.st_size == PROJECTOR_SIZE:
+            return PROJECTOR, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns
+    except OSError:
+        pass
+    return None
+
+
+def projector_status():
+    """Nonblocking health check. None indicates verification in progress."""
+    global _verifier
+    key = _signature()
+    if key is None:
+        return False
+    with _poll_lock:
+        cached = _verified
+        if cached and cached[0] == key:
+            return cached[1]
+        if _verifier is None or not _verifier.is_alive():
+            _verifier = threading.Thread(target=projector_ready, name="wizza-vision-check", daemon=True)
+            _verifier.start()
+    return None
 
 
 def projector_ready():
+    global _verified
     try:
-        return PROJECTOR.stat().st_size == PROJECTOR_SIZE
+        with _verify_lock:
+            key = _signature()
+            if key is None:
+                return False
+            if not _verified or _verified[0] != key:
+                import setup_studio_files as setup
+                _verified = key, setup.checksum(PROJECTOR) == setup.digest
+            return _verified[1] and key == _signature()
     except OSError:
         return False
 
@@ -94,7 +149,13 @@ def has_images(messages):
 def prepare(messages, cwd):
     # Only generated relative paths ever enter the native line protocols.
     if not projector_ready():
-        raise ValueError("Attach an image in Wizza Studio first to download the Qwen4 projector.")
+        # Keep remote API calls from triggering a large download without opt-in.
+        if os.getenv("WIZZA_VISION_DOWNLOAD") != "1":
+            raise ValueError("Qwen4 projector missing or damaged. Attach a picture in Studio to repair it or set WIZZA_VISION_DOWNLOAD=1.")
+        try:
+            ensure_projector()
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise ValueError("Could not install the verified Qwen4 projector. Check curl, connectivity and disk space.") from exc
     with tempfile.TemporaryDirectory(dir=DIR, prefix="img-") as tmp:
         folder = Path(tmp)
         tasks, items, result = [], [], []

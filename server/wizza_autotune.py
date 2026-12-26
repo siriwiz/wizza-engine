@@ -545,7 +545,7 @@ def probe_hardware(wizza_root: Path, configured_lib_dirs: list[str] | None = Non
 _VALUE_FLAGS: set[str] = {
     "--pack", "--native", "--native-dense-gguf", "--ple-gguf", "--ple-io",
     "--expert-profile", "--expert-cache", "--mtp", "--mtp-q4", "--mtp-draft-vocab",
-    "--spec-min-p", "--lookup-chain", "--lookup-max-t", "--prefill", "--kv",
+    "--spec-min-p", "--suffix-draft", "--lookup-chain", "--lookup-max-t", "--prefill", "--kv",
     "--kv-resident", "--max-context", "--vram-reserve-mib", "--conversation-cache-mib",
     "--conversation-cache-min-free-mib", "--draft", "--draft-model", "--draft-tap",
     "--draft-fallback", "--spec", "--draft-cap", "--draft-conf", "--draft-mtp-spec",
@@ -2151,6 +2151,24 @@ def _rtx_schedule(cfg, raw, hw, gpu, calibration, changes, *, flash, root=None):
     changes.extend(pending)
 
 
+def target_only(cfg, report):
+    """Keep placement and sampling, remove all sources of speculative proposals."""
+    for flag in ("--mtp", "--mtp-q4", "--mtp-draft-vocab", "--draft", "--draft-model",
+                 "--draft-tap", "--draft-fallback", "--draft-cap", "--draft-conf",
+                 "--draft-mtp-spec", "--draft-mtp-min-p", "--spec", "--spec-min-p",
+                 "--lookup-chain", "--lookup-max-t", "--lookup-sizes"):
+        _set_arg(cfg["args"], flag, None)
+    # Native IQ --serve requires at least two allocated rows even when
+    # draft_on is false. Explicitly disable its default suffix matcher.
+    _set_arg(cfg["args"], "--spec", "2")
+    _set_arg(cfg["args"], "--suffix-draft", "0")
+    cfg["drafting"] = "none"
+    cfg["engine_brand"] = cfg.get("engine_brand", "Wizza").replace(" DFLASH2", "")
+    cfg["env"].update(WIZZA_DRAFT_AUTO_LANG="0", WIZZA_CHRONO_SUFFIX="0")
+    report.drafter_label = "Native target only"
+    report.adaptive_draft = False
+
+
 def _rtx_plan(cfg, primary, root, changes, warnings, use_calibration):
     """Focus on one RTX. No sampling, context or speculative policy changes in auto."""
     env, args = cfg["env"], cfg["args"]
@@ -2191,17 +2209,19 @@ def _rtx_plan(cfg, primary, root, changes, warnings, use_calibration):
            ("WIZZA_EXP_MODE", "WIZZA_RTX_EXPERT_TUNE", "WIZZA_DETERMINISTIC",
             "WIZZA_OLD_IQ_MMVQ", "WIZZA_EXPERT_NIBBLE")) or "--deterministic" in args:
         return
-    exe = Path(cfg["exe"])
     if mode == "trial":
-        side = exe.with_name("wizza-engine-rtx" + exe.suffix)
-        if not (root / side).is_file():
-            warnings.append("RTX trial executable unavailable, keeping installed engine")
-            return
-        cfg["exe"] = side.as_posix()
-    # Only engines with the startup probe consume this flag. Older engines ignore it.
+        # A filename alone cannot prove support for the current pack.
+        if __package__:
+            from .wizza_router import verified_allbits
+        else:
+            from wizza_router import verified_allbits
+        native = _resolve_model_path(_get_arg(args, "--native"), root)
+        selected = verified_allbits(root, native, False) if native and native.is_file() else None
+        if selected:
+            cfg["exe"] = selected
+        changes.append(f"RTX trial · integrated expert probe requested on {Path(cfg['exe']).name}")
+    # Older workers ignore this flag. Auto keeps the measured, format-checked route.
     env["WIZZA_RTX_EXPERT_TUNE"] = "1"
-    if mode == "trial" or exe.stem == "wizza-engine-rtx":
-        changes.append("RTX grouped CUDA probe enabled · exact parity and three timing gates")
 
 
 def _measure_hypercore_sizes(args: list[str], wizza_root: Path) -> tuple[float, float]:
@@ -3047,7 +3067,7 @@ def _cli_main(argv: list[str] | None = None) -> int:
     import json
 
     root = Path(__file__).resolve().parents[1]
-    ap = argparse.ArgumentParser(description="Wizza Engine v2.5.13 — Smart Auto-Hardware Tuner Diagnostic")
+    ap = argparse.ArgumentParser(description="Wizza Engine v2.5.14 — Smart Auto-Hardware Tuner Diagnostic")
     ap.add_argument("--config", default=str(root / "config" / "wizza-qwen4-turbo.json"))
     ap.add_argument("--json", action="store_true", help="Print structured JSON report")
     ap.add_argument("--summary", action="store_true", help="Print compact 2-line hardware summary for CMD menu")

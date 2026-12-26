@@ -72,6 +72,19 @@ class WizzaTokenizer:
                 self.special_tokens[tok_str] = idx
                 self.special_id_set.add(idx)
 
+        # Some GGUF exports mark a real control piece as normal. Restore only
+        # the exact native layout in memory. Never invent an ID or modify a pack.
+        self.vision_repaired = False
+        vision = {"<|vision_start|>": 248053, "<|vision_end|>": 248054, "<|image_pad|>": 248056}
+        if (self.vocab_size > 248056 and
+                all(self.id_to_token[i] == token and self.special_tokens.get(token, i) == i
+                    for token, i in vision.items())):
+            for token, i in vision.items():
+                if token not in self.special_tokens:
+                    self.special_tokens[token] = i
+                    self.special_id_set.add(i)
+                    self.vision_repaired = True
+
         self.im_start_id = self.special_tokens.get("<|im_start|>", 248045)
         self.im_end_id = self.special_tokens.get("<|im_end|>", 248046)
         self.endoftext_id = self.special_tokens.get("<|endoftext|>", 248044)

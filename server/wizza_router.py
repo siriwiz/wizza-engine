@@ -1,5 +1,5 @@
 """
-WIZZA ENGINE v2.5.13 — UNIFIED MODEL AUTO-ROUTER & ZERO-CONFIG AUTO-PACKER
+WIZZA ENGINE v2.5.14 — UNIFIED MODEL AUTO-ROUTER & ZERO-CONFIG AUTO-PACKER
 =======================================================================
 Drop ANY `.gguf` model into `models/` (or pass any external path via
 `WIZZA.cmd run <path>` / `WIZZA.cmd <path>` / `wizza_server.py --model <path>`).
@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -417,7 +418,7 @@ def verified_allbits(root, source, is_flash):
     """An optional sibling may only replace a working direct route after format checks."""
     stem = "wizza-flashnext-allbits" if is_flash else "wizza-engine-allbits"
     side = root / "bin" / (stem + (".exe" if os.name == "nt" else ""))
-    if not side.is_file():
+    if not side.is_file() or not os.access(side, os.X_OK) or not side.stat().st_size:
         return None
     try:
         if is_flash:
@@ -430,7 +431,7 @@ def verified_allbits(root, source, is_flash):
                     not q4.can_map_ple(*q4._table(ple), caps, q4.pack.resolve_shards(source))
                     or q4.expert_support(root, source, exe=side)):
                 return None
-    except (OSError, RuntimeError, ValueError):
+    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
         return None
     return side.relative_to(root).as_posix()
 
@@ -608,7 +609,7 @@ def build_auto_config(
                 flash_cfg.update(model_name="wizza/" + chosen.key,
                                  aliases=[chosen.key, chosen.title, "gpt-4o", "claude-3-7-sonnet-latest"],
                                  log=f"logs/wizza-{chosen.key}.log",
-                                 engine_brand="WIZZA ENGINE v2.5.13 — QWEN3.8 FLASH NEXT")
+                                 engine_brand="WIZZA ENGINE v2.5.14 — QWEN3.8 FLASH NEXT")
             flash_cfg["_auto_ada"] = True
             return flash_cfg, flash_template, "Flash Next DFlash2 Q4 (verified)" + pack_note
         except q4.Unsupported as exc:
@@ -754,7 +755,7 @@ def build_auto_config(
                        WIZZA_TOPP_ENERGY="0", WIZZA_TOPP_COALESCE="0")
         tok_dir = chosen.pack_dir / "tokenizer"
         cfg = {
-            "engine_brand": f"WIZZA ENGINE v2.5.13 — HYPERCORE ({chosen.title})" + (" DFLASH2" if has_df2 else ""),
+            "engine_brand": f"WIZZA ENGINE v2.5.14 — HYPERCORE ({chosen.title})" + (" DFLASH2" if has_df2 else ""),
             "exe": exe_rel,
             "auto_tune": True,
             "lib_dirs": ["bin"],
@@ -885,7 +886,7 @@ def build_auto_config(
     u_args.append("--no-ui")
 
     cfg = {
-        "engine_brand": f"WIZZA ENGINE v2.5.13 — UNIVERSAL ({chosen.title})",
+        "engine_brand": f"WIZZA ENGINE v2.5.14 — UNIVERSAL ({chosen.title})",
         "engine_kind": "llamacpp",
         "family": chosen.arch,
         "drafter_label": drafter_lbl,

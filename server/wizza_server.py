@@ -1,5 +1,5 @@
 """
-WIZZA ENGINE v2.5.13 — STANDALONE HYPERCORE GATEWAY & STUDIO SERVER
+WIZZA ENGINE v2.5.14 — STANDALONE HYPERCORE GATEWAY & STUDIO SERVER
 ================================================================
 100% Pure Wizza Python Server (stdlib + regex + jinja2).
 Zero dependency on external control packages or AppData runtimes.
@@ -463,7 +463,7 @@ def _print_wizza_banner(cfg_path: Path, cfg: dict[str, Any], host: str, port: in
         drafter_desc = cfg["drafter_label"]
     preset_tag = "MUSE GLIMMER" if is_muse else cfg_path.stem.upper()
     backend = dense_label(cfg).upper() if is_muse else ("GGUF" if is_universal else "HYPERCORE")
-    sub = f"  [ WIZZA ENGINE v2.5.13 // {backend} // NVIDIA CUDA ]"
+    sub = f"  [ WIZZA ENGINE v2.5.14 // {backend} // NVIDIA CUDA ]"
     model = cfg.get("model_name") or cfg.get("family") or "Local model"
     fields = [
         ("Preset", preset_tag),
@@ -747,6 +747,28 @@ def _output_limit(context: int, requested: Any) -> int:
     return max(1, context // 2)
 
 
+def _reasoning_budget(body, default=None):
+    """Optional upper bound on thinking only. Never reduce the output allowance."""
+    for obj, key in ((body, "reasoning_budget_tokens"), (body.get("reasoning"), "budget_tokens"),
+                     (body.get("thinking"), "budget_tokens"),
+                     (body.get("chat_template_kwargs"), "reasoning_budget_tokens")):
+        if isinstance(obj, dict) and obj.get(key) is not None:
+            value = obj[key]
+            if type(value) is not int or value <= 0:
+                raise ValueError("reasoning_budget_tokens must be a positive integer")
+            return value
+    return default
+
+
+def _completion_details(meta):
+    # Forced template tokens use context but are not sampled reasoning.
+    inserted = int(meta.get("server_inserted_tokens") or 0)
+    details = {"reasoning_tokens": max(0, int(meta.get("reasoning_tokens") or 0) - inserted)}
+    if inserted:
+        details["server_inserted_tokens"] = inserted
+    return details
+
+
 def _thinking_limit(output: int) -> int:
     # A proportional reserve avoids a fixed reasoning cap on large contexts.
     # A short turn still needs room for the delimiter and a useful answer.
@@ -967,6 +989,7 @@ class _WizzaServerRuntime:
         self.family = str(cfg.get("family") or ("nemochonk" if self.engine_kind == "llamacpp" else "qwen4"))
         self.model = str(cfg.get("model_name") or "wizza/qwen4-35b-a3b-uncensored")
         self.aliases = list(cfg.get("aliases") or [])
+        self.default_thinking_budget = _reasoning_budget(cfg)
         self.default_effort = str(cfg.get("effort") or cfg.get("reasoning_effort") or "off")
         # Flash-Next can share the qwen4exp backend and default family.
         self.qwen4_profile = self.family == "qwen4" and (
@@ -1048,10 +1071,17 @@ class _WizzaServerRuntime:
             self.engine = WizzaEngineBridge(cfg, self.log_path)
             self.engine.bind_code_rows(self.tok)
 
-        self.images = (self.engine_kind != "llamacpp" and self.qwen4_profile
-                       and wizza_vision.available(self.tok))
-        if self.images and "--vision" not in self.engine.args:
-            self.engine.args.append("--vision")
+        self.vision_error = (
+            "Image input requires the native Qwen4 runtime. Current backend is llama.cpp."
+            if self.engine_kind == "llamacpp" else
+            "Image input requires a Qwen4 35B A3B profile." if not self.qwen4_profile else
+            wizza_vision.unavailable_reason(self.tok)
+        )
+        self.images = not self.vision_error
+        if self.images:
+            wizza_vision.projector_status()
+            if "--vision" not in self.engine.args:
+                self.engine.args.append("--vision")
 
         self.series_lock = threading.Lock()
         self.gpu_series: dict[str, collections.deque[float]] = {
@@ -1091,7 +1121,7 @@ class _WizzaServerRuntime:
             yield from self._chat_stream(messages, **options)
             return
         if not getattr(self, "images", False):
-            raise EngineError("Vision unavailable for this model. Select Qwen4 with its vision projector.",
+            raise EngineError(getattr(self, "vision_error", "Vision unavailable for this model."),
                               status_code=400, error_type="invalid_request_error")
         import contextlib
         with contextlib.ExitStack() as stack:
@@ -1117,6 +1147,8 @@ class _WizzaServerRuntime:
         cancel_ev: threading.Event | None = None,
     ):
         """Yields structured events: ('meta', {...}), ('reasoning', str), ('content', str), ('done', {...})."""
+        if requested_thinking_budget is None:
+            requested_thinking_budget = getattr(self, "default_thinking_budget", None)
         if self.engine_kind == "llamacpp":
             yield from self.engine.chat_stream(
                 messages,
@@ -1125,6 +1157,7 @@ class _WizzaServerRuntime:
                 tools=tools,
                 reasoning_effort=reasoning_effort,
                 enable_thinking=enable_thinking,
+                requested_thinking_budget=requested_thinking_budget,
                 stops=stops,
                 cancel_ev=cancel_ev,
             )
@@ -1204,6 +1237,7 @@ class _WizzaServerRuntime:
         pending = ""
         gen_tokens = 0
         reasoning_tokens = 0
+        inserted_tokens = 0
         finish_reason = "stop"
         has_tools = bool(tools)
         answered = False
@@ -1440,6 +1474,7 @@ class _WizzaServerRuntime:
                 generated_ids.extend(resume_ids)
                 gen_tokens += len(resume_ids)
                 reasoning_tokens += len(resume_ids)
+                inserted_tokens += len(resume_ids)
                 cur_prompt_ids = list(prompt_ids) + generated_ids
                 print("[wizza] REVIEW resumed after repeated identical lines", flush=True)
                 continue
@@ -1506,6 +1541,7 @@ class _WizzaServerRuntime:
                         gen_tokens += len(close_suffix_ids)
                         # Forced delimiters are hidden, never report them as visible output.
                         reasoning_tokens += len(close_suffix_ids)
+                        inserted_tokens += len(close_suffix_ids)
                     cur_prompt_ids = list(prompt_ids) + generated_ids
                     continue
                 finish_reason = "length"
@@ -1557,6 +1593,7 @@ class _WizzaServerRuntime:
                 "completion_tokens": gen_tokens,
                 "cached_tokens": reused,
                 "reasoning_tokens": reasoning_tokens,
+                "server_inserted_tokens": inserted_tokens,
                 "reasoning_recoveries": recovery_count,
                 "tool_calls": tool_calls,
             },
@@ -1709,13 +1746,17 @@ class WizzaHTTPHandler(BaseHTTPRequestHandler):
             return
 
         if p == "/health":
+            ready = rt.images and wizza_vision.projector_status()
             self._send_json(200, {
                 "status": "ok",
                 "max_context": rt.engine.max_context,
                 "model": rt.model,
                 "family": rt.family,
-                "images": rt.images and wizza_vision.projector_ready(),
-                "vision_setup": rt.images and not wizza_vision.projector_ready(),
+                "images": bool(ready),
+                "vision_verifying": ready is None,
+                "vision_setup": rt.images and not ready,
+                "vision_error": getattr(rt, "vision_error", "") or ("Projector missing or checksum mismatch." if rt.images and ready is False else None),
+                "vision_tokenizer_repaired": bool(getattr(getattr(rt, "tok", None), "vision_repaired", False)),
                 "vision_bytes": wizza_vision.download_bytes() if rt.images else 0,
                 "api_key": bool(rt.api_key),
                 "image_generation": False,
@@ -1776,7 +1817,7 @@ class WizzaHTTPHandler(BaseHTTPRequestHandler):
             disp_host = "127.0.0.1" if rt.host in ("0.0.0.0", "::", "") else rt.host
             self._send_json(200, {
                 "status": "online" if rt.engine.loaded else "loading",
-                "engine": str(rt.cfg.get("engine_brand") or "WIZZA ENGINE v2.5.13 — HYPERCORE"),
+                "engine": str(rt.cfg.get("engine_brand") or "WIZZA ENGINE v2.5.14 — HYPERCORE"),
                 "model": rt.model,
                 "aliases": list(rt.aliases),
                 "max_context": rt.engine.max_context,
@@ -1878,7 +1919,7 @@ class WizzaHTTPHandler(BaseHTTPRequestHandler):
                     or self.headers.get("Content-Length", "0") != "0"
                     or self.headers.get("Transfer-Encoding") or not rt.images):
                 self.close_connection = True
-                self._send_json(400, {"error": {"message": "Vision unavailable for this model."}})
+                self._send_json(400, {"error": {"message": getattr(rt, "vision_error", "") or "Invalid Studio vision request."}})
                 return
             try:
                 wizza_vision.ensure_projector()
@@ -1894,11 +1935,18 @@ class WizzaHTTPHandler(BaseHTTPRequestHandler):
             return
         try:
             body = self._read_json()
+            if not isinstance(body, dict):
+                raise ValueError("Expected a JSON object")
         except Exception as exc:
             self._send_json(400, {"error": {"message": f"Invalid JSON: {exc}", "type": "invalid_request_error"}})
             return
 
         if p in ("/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/messages"):
+            try:
+                body["reasoning_budget_tokens"] = _reasoning_budget(body)
+            except ValueError as exc:
+                self._send_json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
+                return
             req_model = str(body.get("model") or rt.model)
             requested = f"  requested={ascii(req_model[:128])}" if req_model != rt.model and req_model not in rt.aliases else ""
             stream_flag = "on" if bool(body.get("stream", False)) else "off"
@@ -1915,7 +1963,10 @@ class WizzaHTTPHandler(BaseHTTPRequestHandler):
         elif p == "/v1/completions":
             self._handle_openai_completions(rt, body)
         elif p == "/v1/responses":
-            self._handle_openai_responses(rt, body)
+            try:
+                self._handle_openai_responses(rt, body)
+            except EngineError as exc:
+                self._send_json(exc.status_code, {"error": {"message": str(exc), "type": exc.error_type}})
         elif p == "/v1/messages":
             self._handle_anthropic_messages(rt, body)
         else:
@@ -1949,6 +2000,7 @@ class WizzaHTTPHandler(BaseHTTPRequestHandler):
                 tools=tools,
                 reasoning_effort=reasoning_effort,
                 enable_thinking=enable_thinking,
+                requested_thinking_budget=body.get("reasoning_budget_tokens"),
                 qwen4_native=body.get("qwen4_native") is True,
                 stops=stops,
                 cancel_ev=cancel_ev,
@@ -1987,7 +2039,7 @@ class WizzaHTTPHandler(BaseHTTPRequestHandler):
                         "completion_tokens": ct,
                         "total_tokens": pt + ct,
                         "prompt_tokens_details": {"cached_tokens": int(done_meta.get("cached_tokens") or 0)},
-                        "completion_tokens_details": {"reasoning_tokens": int(done_meta.get("reasoning_tokens") or 0)},
+                        "completion_tokens_details": _completion_details(done_meta),
                     },
                 })
                 return
@@ -2057,7 +2109,7 @@ class WizzaHTTPHandler(BaseHTTPRequestHandler):
                                 "completion_tokens": ct,
                                 "total_tokens": pt + ct,
                                 "prompt_tokens_details": {"cached_tokens": int(val.get("cached_tokens") or 0)},
-                                "completion_tokens_details": {"reasoning_tokens": int(val.get("reasoning_tokens") or 0)},
+                                "completion_tokens_details": _completion_details(val),
                             },
                         }
                         self._sse_send(f"data: {json.dumps(uchunk, ensure_ascii=False)}\n\n")
@@ -2123,6 +2175,7 @@ class WizzaHTTPHandler(BaseHTTPRequestHandler):
                 max_tokens=max_tokens,
                 sampling=sampling,
                 reasoning_effort=_request_effort(body) or "none",
+                requested_thinking_budget=body.get("reasoning_budget_tokens"),
                 qwen4_native=body.get("qwen4_native") is True,
                 stops=stops,
                 cancel_ev=cancel_ev,
@@ -2208,6 +2261,7 @@ class WizzaHTTPHandler(BaseHTTPRequestHandler):
         for kind, val in rt.generate_chat_stream(
             msgs, max_tokens=max_tokens, sampling=sampling, reasoning_effort=_request_effort(body),
             enable_thinking=body.get("enable_thinking"),
+            requested_thinking_budget=body.get("reasoning_budget_tokens"),
             qwen4_native=body.get("qwen4_native") is True,
         ):
             if kind == "content":
@@ -2300,7 +2354,6 @@ class WizzaHTTPHandler(BaseHTTPRequestHandler):
                 if isinstance(t, dict)
             ]
 
-        thinking_cfg = body.get("thinking")
         enable_thinking = _message_thinking(body)
         max_tokens = _output_limit(rt.engine.max_context, body.get("max_tokens"))
         stream = bool(body.get("stream", False))
@@ -2321,7 +2374,7 @@ class WizzaHTTPHandler(BaseHTTPRequestHandler):
                 tools=oai_tools,
                 enable_thinking=enable_thinking,
                 reasoning_effort=_request_effort(body),
-                requested_thinking_budget=thinking_cfg.get("budget_tokens") if enable_thinking and isinstance(thinking_cfg, dict) else None,
+                requested_thinking_budget=body.get("reasoning_budget_tokens"),
                 qwen4_native=body.get("qwen4_native") is True,
                 stops=stops,
                 cancel_ev=cancel_ev,
@@ -2585,13 +2638,15 @@ def apply_context_cap(cfg, report, cap):
 
 def main(argv: list[str] | None = None) -> int:
     use_color = _install_wizza_console()
-    ap = argparse.ArgumentParser(description="Wizza Engine v2.5.13 — Standalone HyperCore Gateway")
+    ap = argparse.ArgumentParser(description="Wizza Engine v2.5.14 — Standalone HyperCore Gateway")
     ap.add_argument("--config", default=str(WIZZA_ROOT / "config" / "wizza-qwen4-hyper.json"))
     ap.add_argument("--model", default=None, help="Auto-route any model name, folder in models/, or .gguf path")
     ap.add_argument("--mode", default="focus", choices=["focus", "hyper", "turbo", "lossless"], help="HyperCore tuning mode when auto-routing qwen4exp")
     ap.add_argument("--host", default=None)
     ap.add_argument("--port", type=int, default=None)
     ap.add_argument("--engine", default="wizza")
+    ap.add_argument("--reasoning-budget-tokens", type=int, help="Optional thinking budget for enabled reasoning")
+    ap.add_argument("--no-draft", action="store_true", help="Compare native target-only decode without DFlash2, MTP or lookup")
     ap.add_argument("--owner-fd", type=int, default=None)
     ap.add_argument("--context-cap", type=int, choices=CONTEXT_CAPS)
     ap.add_argument("--shutdown-timeout", type=float, default=15.0)
@@ -2609,8 +2664,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.context_cap and raw_cfg.get("family") in ("nemochonk", "muse-glimmer"):
         # Include the chosen window in the KV and layer placement budget.
         raw_cfg["desktop_context"] = args.context_cap
+    if args.reasoning_budget_tokens is not None:
+        raw_cfg["reasoning_budget_tokens"] = args.reasoning_budget_tokens
+    try:
+        _reasoning_budget(raw_cfg)
+    except ValueError as exc:
+        ap.error(str(exc))
     cfg, tune_report = auto_tune_config(raw_cfg, WIZZA_ROOT, cfg_path=cfg_path)
     apply_context_cap(cfg, tune_report, args.context_cap)
+    if args.no_draft:
+        if cfg.get("engine_kind") == "llamacpp" or "--native" not in cfg["args"]:
+            ap.error("--no-draft requires a native Qwen4 or Flash Next target")
+        from wizza_autotune import target_only
+        target_only(cfg, tune_report)
     host = args.host or str(cfg.get("host") or "127.0.0.1")
     port = int(args.port or cfg.get("port") or 8090)
 
@@ -2641,7 +2707,9 @@ def main(argv: list[str] | None = None) -> int:
     def notify_trial(msg):
         print(f"[wizza] {msg}", flush=True)
 
-    if cfg.get("_auto_remote"):
+    if args.no_draft:
+        notify_trial("Native target only · speculative decoding disabled for comparison")
+    elif cfg.get("_auto_remote"):
         from wizza_multigpu import tune as tune_link
         cfg = tune_link(cfg, tune_report, WIZZA_ROOT, notify_trial)
     else:
@@ -2649,7 +2717,8 @@ def main(argv: list[str] | None = None) -> int:
     decode_trial = cfg is not untuned
     import wizza_native_draft as native_draft
     before_draft = cfg
-    cfg = native_draft.tune(cfg, raw_cfg, tune_report, WIZZA_ROOT, notify_trial)
+    if not args.no_draft:
+        cfg = native_draft.tune(cfg, raw_cfg, tune_report, WIZZA_ROOT, notify_trial)
     draft_trial = cfg is not before_draft
     cfg = prepare_dense(cfg, WIZZA_ROOT, tune_report, dense_progress)
     _print_wizza_banner(cfg_path, cfg, host, port, use_color)

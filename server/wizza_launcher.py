@@ -226,7 +226,7 @@ def _serve(cmd: list[str], env: dict) -> int:
 
 def _run_config(cfg_path: Path, label: str, color: bool,
                 extra_args: list[str] | None = None, extra_env: dict[str, str] | None = None) -> int:
-    _set_title(f"WIZZA ENGINE v2.5.13 - {label} LIVE CONSOLE (http://127.0.0.1:8090/)")
+    _set_title(f"WIZZA ENGINE v2.5.14 - {label} LIVE CONSOLE (http://127.0.0.1:8090/)")
     env = dict(os.environ)
     env["WIZZA_COLOR"] = "1" if color else "0"
     env["PYTHONUTF8"] = "1"
@@ -254,7 +254,7 @@ def _launch_auto(target: str, color: bool, mode: str = "focus") -> int:
     if cfg.get("family") != "muse-glimmer":
         print(f"\n{_grad('[wizza]', bold=True, color=color)} {_c(route_msg, (165, 255, 115), True, color)}", flush=True)
     _stop_if_running(label, color)
-    _set_title(f"WIZZA ENGINE v2.5.13 - {label} (AUTO-ROUTER)")
+    _set_title(f"WIZZA ENGINE v2.5.14 - {label} (AUTO-ROUTER)")
     env = dict(os.environ)
     env["WIZZA_COLOR"] = "1" if color else "0"
     env["PYTHONUTF8"] = "1"

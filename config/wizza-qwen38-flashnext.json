@@ -1,5 +1,5 @@
 {
-  "engine_brand": "WIZZA ENGINE v2.5.13 — HYPERCORE (QWEN 3.8 FLASH-NEXT IQ2_XS + INDEXED DFLASH2)",
+  "engine_brand": "WIZZA ENGINE v2.5.14 — HYPERCORE (QWEN 3.8 FLASH-NEXT IQ2_XS + INDEXED DFLASH2)",
   "exe": "bin/wizza-flashnext.exe",
   "auto_tune": true,
   "lib_dirs": [

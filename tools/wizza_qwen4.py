@@ -460,13 +460,16 @@ def _supports(exe, modified, types):
         paths = ("PATH",) if os.name == "nt" else ("PATH", "LD_LIBRARY_PATH")
         for key in paths:
             env[key] = os.pathsep.join(filter(None, (str(exe.parent.parent.resolve()), env.get(key))))
-    result = subprocess.run([str(exe), '--expert-support', arg], cwd=exe.parent, env=env,
-                            capture_output=True, timeout=15,
-                            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    try:
+        result = subprocess.run([str(exe), '--expert-support', arg], cwd=exe.parent, env=env,
+                                capture_output=True, timeout=15,
+                                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    except (OSError, subprocess.TimeoutExpired):
+        return False
     if result.returncode == 3 and result.stdout.strip() == b'unsupported':
         return False
     if result.returncode or result.stdout.strip() != b'supported':
-        raise RuntimeError('Cannot verify the expert kernels in ' + str(exe))
+        return False  # Probe failed. Let the router try another compatible build.
     return True
 
 

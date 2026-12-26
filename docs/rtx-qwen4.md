@@ -1,6 +1,6 @@
 # RTX expert tuning for Qwen4 Focus
 
-Run `native-v2\build.cmd q4_rtx` to build the separate `bin\wizza-engine-rtx.exe` for SM 75, 86, 89 and 120 plus compute 120 PTX. The existing engine stays in place. The Q4 Lite CMake target includes the same startup probe on a normal rebuild.
+The combined Qwen4 runtime includes the expert probe on Windows and Linux. No separate RTX executable is required.
 
 In PowerShell, set the mode for the current terminal before opening WIZZA.
 
@@ -12,7 +12,7 @@ $env:WIZZA_RTX_MODE = 'trial'
 Choose the Qwen4 Focus preset with DFlash2. The launcher reads the expert table from the local pack. It validates all 40 offsets, multiplies each layer's actual slot width by 256 experts and checks the reported total. For split packs with a native projection file it estimates resident VRAM separately from PLE. The native allocator still checks live free memory, includes the reserve and packs the ranked experts in order.
 
 - `auto` keeps the configured executable. Builds containing the RTX tuner can probe at startup. Older executables ignore the new flag.
-- `trial` selects the separate RTX build when available. The launcher retains the configured binary if the trial file is missing.
+- `trial` requests the integrated probe. A Windows allbits worker must pass the model layout and kernel checks before it can replace the current route. Linux uses its combined worker.
 - `consistent` uses the configured executable, fixes the draft cost policy, routes misses through the GPU and disables CPU prefill sharing and adaptive fetch. With automatic cache sizing it also rounds a conservative expert budget to 128-slot steps when there is room. The allocator checks free VRAM again. This diagnostic can slow down long prompts. Check repeatability on the target rig.
 - `off` bypasses the launcher probe. Clear the terminal setting with `Remove-Item Env:WIZZA_RTX_MODE`.
 

@@ -19,14 +19,15 @@ def install(out, source, name):
     shutil.copyfile(source, path)
     if path.suffix in {".py", ".sh"}:
         path.write_bytes(path.read_bytes().replace(b"\r\n", b"\n"))
-    path.chmod(0o755 if name.startswith("bin/wizza-") or name.endswith(".sh") else 0o644)
+    path.chmod(0o755 if name == "bin/strata-vision" or name.startswith("bin/wizza-") or name.endswith(".sh") else 0o644)
 
 
 def stage(out, build, cuda, wheels):
     out.mkdir(parents=True, exist_ok=False)
     (out / "models").mkdir()
     for pattern in ("LICENSE", "README.md", "start-wizza-linux.sh", "docs/release-2.5.11.md",
-                    "docs/release-2.5.13.md", "native-v2/AUTO-PACK-RTX.md",
+                    "docs/release-2.5.13.md", "docs/release-2.5.14.md", "docs/vision-notices.txt",
+                    "tools/setup_studio_files.py", "tools/check_quality.py", "tools/check_model_list.py", "tools/check_2514.py", "native-v2/AUTO-PACK-RTX.md",
                     "config/wizza-qwen*.json", "tools/wizza*.py", "server/wizza*.py",
                     "web/*.css", "web/*.js", "web/*.html", "web/*.svg", "web/*.woff2",
                     "web/*.png", "web/chat-licenses.txt", "web/comparison.json"):
@@ -35,6 +36,7 @@ def stage(out, build, cuda, wheels):
             raise FileNotFoundError(pattern)
         for f in matches:
             install(out, f, f.relative_to(ROOT).as_posix())
+    install(out, build/"strata-vision", "bin/strata-vision")
     for family, name in (("q4_lite","wizza-engine"), ("flash_next","wizza-flashnext")):
         install(out, build/family/"wizza-engine", "bin/"+name)
     for mod in (qwen, flash):
@@ -59,7 +61,7 @@ def stage(out, build, cuda, wheels):
     for wheel in wheels.glob("*.whl"):
         install(out, wheel, "bin/wheels/"+wheel.name)
     for tag in ("cp312","cp314"):
-        for name in ("numpy","regex","markupsafe"):
+        for name in ("numpy","regex","markupsafe","pillow"):
             if not list((out/"bin/wheels").glob(f"{name}-*-{tag}-{tag}-*x86_64.whl")):
                 raise ValueError(f"Missing {tag} {name}")
     if not list((out/"bin/wheels").glob("jinja2-*-py3-none-any.whl")):

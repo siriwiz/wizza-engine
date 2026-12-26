@@ -1,7 +1,7 @@
 {
   "name": "wizza-desktop",
   "productName": "Wizza Desktop",
-  "version": "2.5.13",
+  "version": "2.5.14",
   "private": true,
   "main": "main.cjs",
   "scripts": {"dev": "electron . --dev", "start": "electron .", "test": "electron . --check-ui"},
