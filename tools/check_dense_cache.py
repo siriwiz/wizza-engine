@@ -128,7 +128,11 @@ class Tests(unittest.TestCase):
         self.cfg["env"] = {"WIZZA_DENSE_PACK": "1"}
         self.assertIs(self.cfg, self.prepare())
         self.cfg["env"] = {}
-        fixture(self.path, self.rows, experts=64)
+        # Same-size rewrites can keep the original mtime and reuse the cached dense spec.
+        moe = self.folder / "Muse-Glimmer-MoE-Q4_K_M.gguf"
+        fixture(moe, self.rows, experts=64)
+        self.cfg["args"][1] = str(moe)
+        self.assertTrue(tune.inspect_gguf_spec(moe).is_moe)
         self.assertIs(self.cfg, self.prepare())
         self.assertFalse(self.cache.exists())
 
