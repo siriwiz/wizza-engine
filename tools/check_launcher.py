@@ -7,7 +7,7 @@ import re
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -15,6 +15,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "server"))
 import wizza_launcher as app
 import wizza_menu as menu
 import wizza_router as router
+
+
+def fake_keys(source):
+    return patch.object(menu, "keyboard", lambda: nullcontext(source))
 
 
 class LauncherTests(unittest.TestCase):
@@ -160,7 +164,7 @@ class LauncherTests(unittest.TestCase):
         ui.keys = ui.color = True
         rows = [("1", "Start engine", ""), ("2", "Select model", "")]
         mock = SimpleNamespace(getwch=unittest.mock.Mock(side_effect=["\xe0", "P", "\r"]))
-        with patch.dict(sys.modules, {"msvcrt": mock}), redirect_stdout(io.StringIO()) as out:
+        with fake_keys(mock), redirect_stdout(io.StringIO()) as out:
             self.assertEqual(ui.choose("Launcher", "offline", [], rows), "2")
             self.assertIn("\033[?25h", out.getvalue())
         for cols in (40, 60, 80, 120):
@@ -177,7 +181,7 @@ class LauncherTests(unittest.TestCase):
         def read_key():
             frames.append(out.getvalue().split("\033[H")[-1])
             return next(keys)
-        with patch.dict(sys.modules, {"msvcrt": SimpleNamespace(getwch=read_key)}), \
+        with fake_keys(SimpleNamespace(getwch=read_key)), \
                 patch.object(menu.shutil, "get_terminal_size", return_value=os.terminal_size((70, 12))), \
                 redirect_stdout(io.StringIO()) as out:
             self.assertEqual(ui.choose("Test screen", "online", [("CPU", "12C")] * 10,
@@ -206,7 +210,7 @@ class LauncherTests(unittest.TestCase):
         ui.keys = True
         keyboard = SimpleNamespace(getwch=unittest.mock.Mock(side_effect=[" ", " ", "0"]),
                                    kbhit=unittest.mock.Mock(return_value=True))
-        with patch.dict(sys.modules, {"msvcrt": keyboard}), redirect_stdout(io.StringIO()) as out:
+        with fake_keys(keyboard), redirect_stdout(io.StringIO()) as out:
             ui.choose("Performance", "online", [], [("r", "Refresh", "")],
                       refresh=lambda: self.fail("unexpected refresh"))
         self.assertIn("Space Resume", out.getvalue())
@@ -245,6 +249,40 @@ class LauncherTests(unittest.TestCase):
             for key in ("focus","hyper","turbo","lossless","flashnext","mistral5","muse"):
                 self.assertEqual(app.main([key]), 0)
                 self.assertEqual(start.call_args.args[0], key)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux only")
+    def test_linux_stop_session_uses_ctl_and_reports_refusal(self):
+        done = SimpleNamespace(returncode=0, stdout="stopped\n")
+        with patch.object(app.subprocess, "run", return_value=done) as run, redirect_stdout(io.StringIO()):
+            app._stop_session()
+        self.assertEqual(run.call_args.args[0][-1], "stop")
+        done = SimpleNamespace(returncode=1, stdout="port 8090 is held by another program\n")
+        with patch.object(app.subprocess, "run", return_value=done), redirect_stdout(io.StringIO()), \
+                self.assertRaisesRegex(RuntimeError, "another program"):
+            app._stop_session()
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux only")
+    def test_linux_ctrl_c_lets_the_server_finish_shutting_down(self):
+        import signal
+        import subprocess
+        marker = self.root / "closed"
+        child = self.root / "child.py"
+        child.write_text(
+            "import pathlib, signal, sys, time\n"
+            "def stop(*_):\n"
+            "    time.sleep(1); pathlib.Path(sys.argv[1]).touch(); sys.exit(0)\n"
+            "signal.signal(signal.SIGINT, stop)\n"
+            "print('ready', flush=True)\n"
+            "time.sleep(30)\n")
+        code = ("import os, sys; sys.path.insert(0, sys.argv[1]); import wizza_launcher as app\n"
+                "sys.exit(app._serve([sys.executable, sys.argv[2], sys.argv[3]], dict(os.environ)))")
+        proc = subprocess.Popen([sys.executable, "-B", "-c", code, str(Path(app.__file__).parent),
+                                 str(child), str(marker)], stdout=subprocess.PIPE, start_new_session=True)
+        self.addCleanup(proc.stdout.close)
+        self.assertEqual(proc.stdout.readline().strip(), b"ready")
+        os.killpg(proc.pid, signal.SIGINT)
+        self.assertEqual(proc.wait(timeout=10), 0)
+        self.assertTrue(marker.exists())
 
 
 if __name__ == "__main__":

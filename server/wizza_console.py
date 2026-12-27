@@ -1,8 +1,82 @@
-"""Console labels derived from the active Muse plan, including fallback workers."""
+"""Terminal keyboard input and console labels derived from the active Muse plan."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+import os
 from pathlib import Path
 import re
+import select
+import sys
+
+# Escape sequences after ESC, mapped to the msvcrt scan codes the screens handle.
+_KEYS = {"[A": "H", "[B": "P", "OA": "H", "OB": "P", "[H": "G", "[F": "O", "OH": "G", "OF": "O",
+         "[1~": "G", "[4~": "O", "[7~": "G", "[8~": "O", "[5~": "I", "[6~": "Q"}
+_SEQUENCE = re.compile(rb"\x1b(\[[0-9;?]*[@-~]|O.)")
+
+
+class _TerminalKeys:
+    """The msvcrt kbhit/getwch subset over a POSIX terminal. Extended keys start with NUL."""
+
+    def __init__(self, fd):
+        self.fd = fd
+        self.queue = []
+
+    def _ready(self, timeout):
+        return bool(select.select([self.fd], [], [], timeout)[0])
+
+    def _read(self):
+        data = os.read(self.fd, 1024)
+        if not data:
+            raise EOFError
+        # A lone Esc has no bytes following it; a split sequence does.
+        while re.search(rb"\x1b(\[[0-9;?]*|O)?$", data) and self._ready(.05):
+            more = os.read(self.fd, 1024)
+            if not more:
+                break  # Input closed. The next read raises EOFError.
+            data += more
+        i = 0
+        while i < len(data):
+            match = _SEQUENCE.match(data, i)
+            if match:
+                name = match[1].decode()
+                # Drop modifiers: [1;5H is Home, [6;5~ is Page Down.
+                code = _KEYS.get(re.sub(r"1;\d+(?=[A-Z])|;\d+(?=~)", "", name))
+                if code:
+                    self.queue += ["\0", code]
+                i = match.end()
+                continue
+            byte = data[i]
+            if 0 < byte < 128:
+                self.queue.append({10: "\r", 127: "\x08"}.get(byte, chr(byte)))
+            i += 1
+
+    def kbhit(self):
+        while not self.queue and self._ready(0):
+            self._read()
+        return bool(self.queue)
+
+    def getwch(self):
+        while not self.queue:
+            self._read()
+        return self.queue.pop(0)
+
+
+@contextmanager
+def keyboard(fd=None):
+    """Single-key input. Ctrl+C still interrupts, and the terminal mode is always restored."""
+    if os.name == "nt":
+        import msvcrt
+        yield msvcrt
+        return
+    import termios
+    import tty
+    fd = sys.stdin.fileno() if fd is None else fd
+    previous = termios.tcgetattr(fd)
+    try:
+        tty.setcbreak(fd, termios.TCSANOW)
+        yield _TerminalKeys(fd)
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, previous)
 
 
 def option(args, *names, default=""):

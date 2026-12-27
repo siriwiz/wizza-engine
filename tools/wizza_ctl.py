@@ -14,6 +14,7 @@ import argparse
 import ctypes
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -107,6 +108,8 @@ def _nvidia_free_mib() -> tuple[int, int]:
 
 def _free_competing_engines() -> None:
     """Stops competing local GPU inference servers (8085 / 8088) if they are holding GPU VRAM."""
+    if sys.platform != "win32":
+        return  # The competing engines are Windows .cmd scripts.
     free_mib, total_mib = _nvidia_free_mib()
     if free_mib >= 7500:
         return
@@ -145,7 +148,147 @@ def _pid_alive(pid: int) -> bool:
         return False
 
 
+STOP_GRACE_S = 20.0
+
+
+def _start_time(pid: int) -> str | None:
+    """Kernel start time of a live process, so a reused PID is never mistaken for it."""
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+    except (OSError, IndexError):
+        return None
+    return None if fields[0] == "Z" else fields[19]
+
+
+def _wizza_kind(pid: int) -> str | None:
+    """'server' or 'engine' only for this user's processes running this installation's files."""
+    proc = Path(f"/proc/{pid}")
+    try:
+        if proc.stat().st_uid != os.getuid():
+            return None
+        argv = proc.joinpath("cmdline").read_bytes().decode(errors="replace").split("\0")
+        exe = os.readlink(proc / "exe")
+        cwd = os.readlink(proc / "cwd")
+    except OSError:
+        return None
+    if exe.startswith(os.path.realpath(WIZZA_ROOT / "bin") + os.sep):
+        return "engine"
+    if not os.path.basename(argv[0]).startswith("python"):
+        return None
+    args = iter(argv[1:])
+    for arg in args:
+        if arg in ("-c", "-m"):
+            return None
+        if arg in ("-X", "-W"):
+            next(args, None)  # The option's value is a separate argument.
+            continue
+        if not arg.startswith("-"):
+            same = os.path.realpath(os.path.join(cwd, arg)) == os.path.realpath(SERVER_PY)
+            return "server" if same else None
+    return None
+
+
+def _descendants(pid: int) -> list[int]:
+    found = []
+    for children in Path(f"/proc/{pid}/task").glob("*/children"):
+        try:
+            for child in map(int, children.read_text().split()):
+                found += [child, *_descendants(child)]
+        except OSError:
+            pass
+    return found
+
+
+def _wizza_processes() -> dict[int, tuple[str, str]]:
+    """{pid: (kind, start time)} for servers, their engine children and orphaned engines."""
+    found = {}
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit() or int(entry) == os.getpid():
+            continue
+        pid = int(entry)
+        kind, started = _wizza_kind(pid), _start_time(pid)
+        if kind and started:
+            found[pid] = (kind, started)
+    root = os.path.realpath(WIZZA_ROOT) + os.sep
+    for server in [p for p, (kind, _) in found.items() if kind == "server"]:
+        for child in _descendants(server):
+            try:
+                ours = os.readlink(f"/proc/{child}/exe").startswith(root)
+            except OSError:
+                continue
+            started = _start_time(child)
+            if ours and started:
+                found.setdefault(child, ("engine", started))
+    return found
+
+
+def _signal_and_wait(targets: dict[int, tuple[str, str]], sig: int, wait_s: float) -> None:
+    for pid, (_, started) in targets.items():
+        if _start_time(pid) == started:
+            try:
+                os.kill(pid, sig)
+            except OSError:
+                pass
+    deadline = time.monotonic() + wait_s
+    while time.monotonic() < deadline and any(_start_time(p) == s for p, (_, s) in targets.items()):
+        time.sleep(0.1)
+
+
+def _listeners(port: int) -> tuple[set[str], set[int]]:
+    """Socket inodes listening on the port and the PIDs visible to this user that hold them."""
+    inodes = set()
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            rows = Path(table).read_text().splitlines()[1:]
+        except OSError:
+            continue
+        for row in (r.split() for r in rows):
+            if row[3] == "0A" and int(row[1].rsplit(":", 1)[1], 16) == port:
+                inodes.add(f"socket:[{row[9]}]")
+    pids = set()
+    for entry in os.listdir("/proc") if inodes else []:
+        if not entry.isdigit():
+            continue
+        try:
+            with os.scandir(f"/proc/{entry}/fd") as fds:
+                if any(os.readlink(fd.path) in inodes for fd in fds):
+                    pids.add(int(entry))
+        except OSError:
+            pass
+    return inodes, pids
+
+
+def _stop_linux(port: int) -> int:
+    targets = _wizza_processes()
+    servers = {p: v for p, v in targets.items() if v[0] == "server"}
+    # The server drains and closes its own engine; whatever survives is signalled next.
+    _signal_and_wait(servers, signal.SIGTERM, STOP_GRACE_S)
+    # Scan again: the server may have started a replacement engine while closing.
+    targets.update(_wizza_processes())
+    rest = {p: v for p, v in targets.items() if _start_time(p) == v[1]}
+    _signal_and_wait(rest, signal.SIGTERM, min(5.0, STOP_GRACE_S))
+    _signal_and_wait(rest, signal.SIGKILL, 5.0)
+    PID_FILE.unlink(missing_ok=True)
+
+    survivors = [p for p, (_, started) in targets.items() if _start_time(p) == started]
+    if survivors:
+        print(f"{_C}[wizza]{_R} {_E}Could not stop Wizza process(es) {survivors}.{_R}")
+        return 1
+    if targets:
+        print(f"{_C}[wizza]{_R} {_G}Wizza Engine stopped and GPU VRAM released.{_R}")
+    inodes, pids = _listeners(port)
+    if inodes:
+        owner = ", ".join(f"PID {p}" for p in sorted(pids)) or "owned by another user"
+        print(f"{_C}[wizza]{_R} {_E}port {port} is held by another program ({owner}); Wizza left it alone.{_R}")
+        return 1
+    if not targets:
+        print(f"{_C}[wizza]{_R} {_D}Wizza Engine is not running.{_R}")
+    return 0
+
+
 def cmd_stop(cfg: dict) -> int:
+    if sys.platform != "win32":
+        return _stop_linux(int(cfg.get("port") or 8090))
     stopped_any = False
     if PID_FILE.is_file():
         try:
@@ -204,7 +347,8 @@ def cmd_status(cfg: dict) -> int:
     print(f"  {_C}Web Chat Studio :{_R} {_G}{tel.get('studio_url')}{_R}")
     print(f"  {_C}OpenAI Base URL :{_R} {_G}{tel.get('openai_base_url')}{_R}")
     print(f"  {_C}Primary Model   :{_R} {tel.get('model')}")
-    print(f"  {_C}GPU VRAM        :{_R} {_Y}{gpu.get('vram_used_mib')} / {gpu.get('vram_total_mib')} MiB{_R} ({gpu.get('name')})")
+    if gpu.get("vram_total_mib") is not None:
+        print(f"  {_C}GPU VRAM        :{_R} {_Y}{gpu.get('vram_used_mib')} / {gpu.get('vram_total_mib')} MiB{_R} ({gpu.get('name')})")
     print(f"  {_C}MoE GPU Cache   :{_R} {_C}{hc.get('expert_slots_active')} / 10,240 experts ({hc.get('expert_cache_gib')} GiB){_R} | Hit Rate: {_G}{hc.get('expert_hit_rate_pct')}%{_R}")
     print(f"  {_C}Prompt Kernels  :{_R} {hc.get('prompt_kernels_line')}")
     print(f"  {_C}Drafter Stack   :{_R} {_M}Hybrid Auto (MTP + DFlash2 Q4){_R} | {hc.get('mtp_format')} ({hc.get('mtp_vram_mib')} MiB)")
@@ -237,28 +381,32 @@ def cmd_start(cfg: dict, wait_s: int, keep_others: bool) -> int:
     CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 
     cmd = [sys.executable, str(SERVER_PY), "--config", str(CONFIG_JSON)]
-    try:
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(WIZZA_ROOT),
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=log_fh,
-            stderr=subprocess.STDOUT,
-            creationflags=CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB,
-            close_fds=True,
-        )
-    except OSError:
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(WIZZA_ROOT),
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=log_fh,
-            stderr=subprocess.STDOUT,
-            creationflags=CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS,
-            close_fds=True,
-        )
+    if sys.platform != "win32":
+        proc = subprocess.Popen(cmd, cwd=str(WIZZA_ROOT), env=env, stdin=subprocess.DEVNULL,
+                                stdout=log_fh, stderr=subprocess.STDOUT, start_new_session=True)
+    else:
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(WIZZA_ROOT),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                creationflags=CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB,
+                close_fds=True,
+            )
+        except OSError:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(WIZZA_ROOT),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                creationflags=CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS,
+                close_fds=True,
+            )
 
     log_fh.close()
     PID_FILE.write_text(str(proc.pid), encoding="utf-8")
@@ -294,7 +442,12 @@ def cmd_foreground(cfg: dict, keep_others: bool) -> int:
         _free_competing_engines()
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
     env = _build_env()
-    return subprocess.call([sys.executable, str(SERVER_PY), "--config", str(CONFIG_JSON)], cwd=str(WIZZA_ROOT), env=env)
+    cmd = [sys.executable, str(SERVER_PY), "--config", str(CONFIG_JSON)]
+    if sys.platform != "win32":
+        # Replace this process so Ctrl+C and signals reach the server directly.
+        os.chdir(WIZZA_ROOT)
+        os.execve(sys.executable, cmd, env)
+    return subprocess.call(cmd, cwd=str(WIZZA_ROOT), env=env)
 
 
 def cmd_bench(cfg: dict, mode: str) -> int:

@@ -198,7 +198,14 @@ def _launch_mode(mode: str, color: bool, extra_args: list[str] | None = None, ex
 
 def _serve(cmd: list[str], env: dict) -> int:
     """A second launcher can ask the owning console to close just its server."""
-    if sys.platform != "win32" or "--owner-fd" in cmd:
+    if sys.platform != "win32":
+        with subprocess.Popen(cmd, cwd=WIZZA_ROOT, env=env) as proc:
+            try:
+                return proc.wait()
+            except KeyboardInterrupt:
+                # Ctrl+C reached the server too. subprocess.call would SIGKILL it mid-shutdown.
+                return proc.wait()
+    if "--owner-fd" in cmd:
         return subprocess.call(cmd, cwd=WIZZA_ROOT, env=env)
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     create = kernel.CreateEventW
@@ -621,7 +628,13 @@ def _advanced(ui, model, mode, status):
 def _stop_session() -> None:
     """Ask this installation's launcher to close the server it owns."""
     if os.name != "nt":
-        raise RuntimeError("Use Ctrl+C in the server terminal to stop Wizza.")
+        print("  Closing the current session…", flush=True)
+        result = subprocess.run([sys.executable, str(WIZZA_ROOT / "tools" / "wizza_ctl.py"), "stop"],
+                                cwd=str(WIZZA_ROOT), capture_output=True, text=True)
+        if result.returncode:
+            raise RuntimeError((result.stdout.strip().splitlines() or result.stderr.strip().splitlines() or ["Could not stop Wizza."])[-1])
+        _wait_offline()
+        return
     script = r"""
     $ErrorActionPreference='Stop'
     $listener=Get-NetTCPConnection -State Listen -LocalPort 8090 -LocalAddress 127.0.0.1
@@ -641,6 +654,10 @@ def _stop_session() -> None:
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
     if result.returncode:
         raise RuntimeError("Press Ctrl+C in the server window to stop this instance.")
+    _wait_offline()
+
+
+def _wait_offline() -> None:
     until = time.monotonic() + 20
     while time.monotonic() < until:
         if telemetry()["status"] == "offline":

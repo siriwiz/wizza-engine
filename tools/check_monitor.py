@@ -82,6 +82,50 @@ class MonitorTests(unittest.TestCase):
         self.assertIn("Start a model", self.frame())
         self.assertNotIn("Decode", self.frame())
 
+    @unittest.skipUnless(sys.platform == "linux", "Linux terminals only")
+    def test_linux_live_keys_and_menu_arrows(self):
+        import fcntl, os, pty, select, struct, subprocess, termios, time
+        code = """
+import sys
+sys.path.insert(0, sys.argv[1])
+import wizza_menu as menu, wizza_monitor as monitor
+monitor.telemetry = lambda: dict(status="offline")
+ui = menu.Console(False)
+monitor.monitor(ui)
+print("PICK", ui.choose("T", "offline", [], [("a", "One", ""), ("b", "Two", "")]))
+"""
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+        before = termios.tcgetattr(slave)
+        env = dict(os.environ)
+        env.pop("COLUMNS", None)
+        env.pop("LINES", None)
+        proc = subprocess.Popen([sys.executable, "-B", "-c", code, str(ROOT / "server")],
+                                stdin=slave, stdout=slave, stderr=slave, env=env)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+
+        def expect(text):
+            seen, until = b"", time.monotonic() + 5
+            while text.encode() not in seen:
+                self.assertLess(time.monotonic(), until, seen[-600:])
+                if select.select([master], [], [], .1)[0]:
+                    seen += os.read(master, 65536)
+
+        expect("MODEL STATE")
+        os.write(master, b" ")
+        expect("PAUSED")
+        os.write(master, b"q")
+        expect("Two")
+        os.write(master, b"\x1b[B")
+        expect("\u203aB   Two")
+        os.write(master, b"\r")
+        expect("PICK b")
+        self.assertEqual(proc.wait(timeout=5), 0)
+        self.assertEqual(termios.tcgetattr(slave), before)
+
 
 if __name__ == "__main__":
     unittest.main()

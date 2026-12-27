@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+from contextlib import nullcontext
 from functools import lru_cache
 import json
 import re
@@ -12,6 +13,8 @@ import sys
 import time
 from http.client import HTTPConnection, HTTPException
 from typing import Callable
+
+from wizza_console import keyboard
 
 LIME = (192, 255, 55)
 INK = (12, 17, 11)
@@ -78,7 +81,7 @@ def _ink(text, fg, bg=None, bold=False):
 class Console:
     def __init__(self, color: bool):
         self.tty = sys.stdin.isatty() and sys.stdout.isatty()
-        self.keys = self.tty and os.name == "nt"
+        self.keys = self.tty
         self.color = color and self.tty
         self.vt = self.color
 
@@ -149,84 +152,84 @@ class Console:
         follow = False
         paused = False
         try:
-            while True:
-                frame = self.render(title, status, fields, rows, index, hint, back)
-                height = max(3, shutil.get_terminal_size().lines - 1)
-                lines = frame.splitlines()
-                selected_visible = True
-                if self.keys and len(lines) > height:
-                    # Keep the selection in view after arrow presses. Manual paging
-                    # remains independent so the user can inspect the hardware rows.
-                    current = len(lines) - 2 - (2 if hint else 0) - len(rows) + index
-                    if follow:
-                        offset = max(current - height + 2, min(offset, current))
-                    offset = max(0, min(offset, len(lines) - height))
-                    selected_visible = offset <= current < offset + height - 1
-                    guide = f"  PgUp/PgDn Scroll   0 {back}"
-                    frame = "\n".join(lines[offset:offset + height - 1] + [self.paint(guide, MUTED)])
-                else:
-                    offset = 0
-                follow = False
-                if refresh and self.keys:
-                    footer = "Space Resume" if paused else "Space Pause"
-                    if shutil.get_terminal_size().columns >= 56:
-                        frame += self.paint("   " + footer, LIME if paused else MUTED)
-                    elif paused:
-                        frame = frame.rsplit("\n", 1)[0] + "\n  Paused   Space Resume"
-                if self.vt or self.color:
-                    frame = "\033[H" + frame.replace("\n", "\033[K\n") + "\033[J"
-                elif self.tty:
-                    self.clear()
-                print(frame, flush=True)
-                if self.keys:
-                    import msvcrt
-                    if self.color:
-                        print("\033[?25l", end="", flush=True)
-                    if refresh and not paused:
-                        until = time.monotonic() + 2
-                        while not msvcrt.kbhit() and time.monotonic() < until:
-                            time.sleep(.05)
-                        if not msvcrt.kbhit():
-                            status, fields = refresh()
-                            continue
-                    key = msvcrt.getwch()
-                    if key in ("\0", "\xe0"):
-                        direction = msvcrt.getwch()
-                        if direction in ("H", "P"):
-                            index = (index + (1 if direction == "P" else -1)) % len(rows)
-                            follow = True
-                        elif direction in ("I", "Q"):  # Page Up / Page Down
-                            offset += (height - 1) * (1 if direction == "Q" else -1)
-                        elif direction in ("G", "O"):  # Home / End
-                            index = 0 if direction == "G" else len(rows) - 1
-                            follow = True
-                        continue
-                    if key == " " and refresh:
-                        paused = not paused
-                        continue
-                    if key == "\x03":
-                        raise KeyboardInterrupt
-                    if key in ("\x1b", "\x08"):
-                        key = "0"
-                    elif key == "\r":
-                        if not selected_visible:
-                            follow = True
-                            continue
-                        key = ""
-                    elif not key.isalnum():
-                        continue
+            with keyboard() if self.keys else nullcontext() as msvcrt:
+                while True:
+                    frame = self.render(title, status, fields, rows, index, hint, back)
+                    height = max(3, shutil.get_terminal_size().lines - 1)
+                    lines = frame.splitlines()
+                    selected_visible = True
+                    if self.keys and len(lines) > height:
+                        # Keep the selection in view after arrow presses. Manual paging
+                        # remains independent so the user can inspect the hardware rows.
+                        current = len(lines) - 2 - (2 if hint else 0) - len(rows) + index
+                        if follow:
+                            offset = max(current - height + 2, min(offset, current))
+                        offset = max(0, min(offset, len(lines) - height))
+                        selected_visible = offset <= current < offset + height - 1
+                        guide = f"  PgUp/PgDn Scroll   0 {back}"
+                        frame = "\n".join(lines[offset:offset + height - 1] + [self.paint(guide, MUTED)])
                     else:
-                        key = key.lower()
-                else:
-                    key = input("  > ").lstrip("\ufeff").strip().lower()
-                if key in ("0", "q", "exit", "quit"):
-                    return "0"
-                if not key:
-                    return keys[index]
-                key = (aliases or {}).get(key, key)
-                if key in keys:
-                    return key
-                hint = "Choose one of the keys shown."
+                        offset = 0
+                    follow = False
+                    if refresh and self.keys:
+                        footer = "Space Resume" if paused else "Space Pause"
+                        if shutil.get_terminal_size().columns >= 56:
+                            frame += self.paint("   " + footer, LIME if paused else MUTED)
+                        elif paused:
+                            frame = frame.rsplit("\n", 1)[0] + "\n  Paused   Space Resume"
+                    if self.vt or self.color:
+                        frame = "\033[H" + frame.replace("\n", "\033[K\n") + "\033[J"
+                    elif self.tty:
+                        self.clear()
+                    print(frame, flush=True)
+                    if self.keys:
+                        if self.color:
+                            print("\033[?25l", end="", flush=True)
+                        if refresh and not paused:
+                            until = time.monotonic() + 2
+                            while not msvcrt.kbhit() and time.monotonic() < until:
+                                time.sleep(.05)
+                            if not msvcrt.kbhit():
+                                status, fields = refresh()
+                                continue
+                        key = msvcrt.getwch()
+                        if key in ("\0", "\xe0"):
+                            direction = msvcrt.getwch()
+                            if direction in ("H", "P"):
+                                index = (index + (1 if direction == "P" else -1)) % len(rows)
+                                follow = True
+                            elif direction in ("I", "Q"):  # Page Up / Page Down
+                                offset += (height - 1) * (1 if direction == "Q" else -1)
+                            elif direction in ("G", "O"):  # Home / End
+                                index = 0 if direction == "G" else len(rows) - 1
+                                follow = True
+                            continue
+                        if key == " " and refresh:
+                            paused = not paused
+                            continue
+                        if key == "\x03":
+                            raise KeyboardInterrupt
+                        if key in ("\x1b", "\x08"):
+                            key = "0"
+                        elif key == "\r":
+                            if not selected_visible:
+                                follow = True
+                                continue
+                            key = ""
+                        elif not key.isalnum():
+                            continue
+                        else:
+                            key = key.lower()
+                    else:
+                        key = input("  > ").lstrip("\ufeff").strip().lower()
+                    if key in ("0", "q", "exit", "quit"):
+                        return "0"
+                    if not key:
+                        return keys[index]
+                    key = (aliases or {}).get(key, key)
+                    if key in keys:
+                        return key
+                    hint = "Choose one of the keys shown."
         finally:
             if self.color:
                 print("\033[?25h" + RESET, end="", flush=True)

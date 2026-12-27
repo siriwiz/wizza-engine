@@ -1,12 +1,15 @@
 """Read-only Wizza terminal dashboard. Shares the launcher and its local health check."""
 from __future__ import annotations
 
+from contextlib import nullcontext
+import os
 from pathlib import Path
 import re
 import shutil
 import time
 import webbrowser
 
+from wizza_console import keyboard
 from wizza_menu import INK, LIME, LINE, MUTED, WARN, WHITE, _clip, telemetry
 from wizza_engine import WizzaLogParser
 
@@ -431,63 +434,65 @@ def monitor(ui, once=False):
         frame = render(snapshot(parsers), ui, width)
         print("\n".join(frame[:-1] if ui.keys else frame))
         return
-    import msvcrt
     paused = False
     offset = 0
     next_read = 0
     previous = None
     cpu_history = []
-    wheel = _ConsoleWheel()
+    wheel = _ConsoleWheel() if os.name == "nt" else None
     try:
-        if ui.vt:
-            print("\033[?1049h\033[?25l",end="",flush=True)
-        while True:
-            now = time.monotonic()
-            size = shutil.get_terminal_size()
-            if not paused and now >= next_read:
-                data = snapshot(parsers)
-                cpu_history.append((data.get("system") or {}).get("cpu_pct"))
-                cpu_history = cpu_history[-120:]
-                gpu = data.get("gpu")
-                if gpu and gpu.get("available") and isinstance(gpu.get("series"),dict):
-                    gpu["series"]["cpu"] = list(cpu_history)
-                next_read = time.monotonic()+1.0
-                previous = None
-            key = (size,paused,offset)
-            if previous != key:
-                lines = render(data, ui, size.columns, size.lines, paused, scrollable=True)
-                content, offset, end, room = viewport(lines, ui, size, offset)
-                wheel.enable(bool(end))
-                if ui.vt:
-                    print("\033[H"+"\033[K\n".join(content)+"\033[J",end="",flush=True)
-                else:
-                    ui.clear()
-                    print("\n".join(content),flush=True)
-                previous = (size, paused, offset)
-            delta = wheel.poll()
-            if delta:
-                offset = max(0,min(end,offset + delta))
-                continue
-            if not msvcrt.kbhit():
-                time.sleep(.06)
-                continue
-            ch = msvcrt.getwch().lower()
-            if ch in ("q","0","\x1b","\x03"):
-                break
-            if ch in ("\x00","\xe0"):
-                step = {"H":-1, "P":1, "I":-room, "Q":room, "G":-end, "O":end}.get(msvcrt.getwch(),0)
-                offset = max(0,min(end,offset + step))
-            if ch == " ":
-                paused = not paused
-                next_read = 0
-            if ch == "r":
-                paused = False
-                next_read = 0
-            if ch == "w":
-                webbrowser.open("http://127.0.0.1:8090/")
-    except KeyboardInterrupt:
+        with keyboard() if ui.keys else nullcontext() as msvcrt:
+            if ui.vt:
+                print("\033[?1049h\033[?25l",end="",flush=True)
+            while True:
+                now = time.monotonic()
+                size = shutil.get_terminal_size()
+                if not paused and now >= next_read:
+                    data = snapshot(parsers)
+                    cpu_history.append((data.get("system") or {}).get("cpu_pct"))
+                    cpu_history = cpu_history[-120:]
+                    gpu = data.get("gpu")
+                    if gpu and gpu.get("available") and isinstance(gpu.get("series"),dict):
+                        gpu["series"]["cpu"] = list(cpu_history)
+                    next_read = time.monotonic()+1.0
+                    previous = None
+                key = (size,paused,offset)
+                if previous != key:
+                    lines = render(data, ui, size.columns, size.lines, paused, scrollable=True)
+                    content, offset, end, room = viewport(lines, ui, size, offset)
+                    if wheel:
+                        wheel.enable(bool(end))
+                    if ui.vt:
+                        print("\033[H"+"\033[K\n".join(content)+"\033[J",end="",flush=True)
+                    else:
+                        ui.clear()
+                        print("\n".join(content),flush=True)
+                    previous = (size, paused, offset)
+                delta = wheel.poll() if wheel else 0
+                if delta:
+                    offset = max(0,min(end,offset + delta))
+                    continue
+                if not msvcrt.kbhit():
+                    time.sleep(.06)
+                    continue
+                ch = msvcrt.getwch().lower()
+                if ch in ("q","0","\x1b","\x03"):
+                    break
+                if ch in ("\x00","\xe0"):
+                    step = {"H":-1, "P":1, "I":-room, "Q":room, "G":-end, "O":end}.get(msvcrt.getwch(),0)
+                    offset = max(0,min(end,offset + step))
+                if ch == " ":
+                    paused = not paused
+                    next_read = 0
+                if ch == "r":
+                    paused = False
+                    next_read = 0
+                if ch == "w":
+                    webbrowser.open("http://127.0.0.1:8090/")
+    except (KeyboardInterrupt, EOFError):
         pass
     finally:
-        wheel.enable(False)
+        if wheel:
+            wheel.enable(False)
         if ui.vt:
             print("\033[?25h\033[?1049l",end="",flush=True)
