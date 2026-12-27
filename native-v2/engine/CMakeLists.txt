@@ -31,6 +31,30 @@ configure_file("${_wizza_geo_out}/wizza/core/geometry_selected.hpp.tmp"
 include_directories(BEFORE "${_wizza_geo_out}")
 message(STATUS "Wizza: target model geometry = ${WIZZA_GEOMETRY}")
 
+# ---- Opt-in HIP (AMD wave32, gfx1201 default). OFF keeps the CUDA default below unchanged.
+set(WIZZA_HOST_X86 FALSE)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i[3-6]86|x86)$")
+  set(WIZZA_HOST_X86 TRUE)
+endif()
+
+option(WIZZA_ENABLE_HIP "Build the HIP targets for wave32 AMD GPUs (gfx1201, gfx1100)" OFF)
+if(WIZZA_ENABLE_HIP)
+  include(cmake/wizza_hip_backend.cmake)
+  set(_wizza_gpu_runtime_target wizza_hip_runtime)
+  set(_wizza_blas_targets roc::hipblas)
+  if(WIZZA_HIPBLASLT_AVAILABLE)
+    list(APPEND _wizza_blas_targets roc::hipblaslt)
+  endif()
+  set(_wizza_gpu_include_directories "${CMAKE_CURRENT_SOURCE_DIR}/include/wizza/hip_compat")
+  set(CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES ${_wizza_gpu_include_directories})
+  find_package(Threads REQUIRED)
+  message(STATUS "Wizza: HIP enabled, arch ${WIZZA_HIP_ARCHS}")
+  add_compile_definitions(
+    WIZZA_VERSION="${PROJECT_VERSION}"
+    WIZZA_VERIFY_MAX_T=8
+    WIZZA_Q6K_EXPERTS=1
+  )
+else()
 # ---- NVIDIA CUDA Multi-Series Toolchain (Turing -> Blackwell + DGX Spark GB10)
 if(MSVC AND NOT DEFINED CMAKE_CUDA_RUNTIME_LIBRARY)
   set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
@@ -67,11 +91,6 @@ elseif(NOT DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT DEFINED ENV{CUDAARCHS})
   set(CMAKE_CUDA_ARCHITECTURES "75-real;80-real;86-real;89-real;90-real;100-real;120-real;121-real;121-virtual" CACHE STRING "NVIDIA CUDA architectures (RTX 20/30/40/50 + A100/H100/B200 + DGX Spark GB10)")
 endif()
 
-set(WIZZA_HOST_X86 FALSE)
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i[3-6]86|x86)$")
-  set(WIZZA_HOST_X86 TRUE)
-endif()
-
 enable_language(CUDA)
 find_package(CUDAToolkit REQUIRED)
 find_package(Threads REQUIRED)
@@ -93,6 +112,9 @@ set(_wizza_blas_targets CUDA::cublas)
 if(TARGET CUDA::cublasLt AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.8)
   list(APPEND _wizza_blas_targets CUDA::cublasLt)
   add_compile_definitions(WIZZA_CUBLASLT_MXFP8=1)
+endif()
+  set(_wizza_gpu_runtime_target CUDA::cudart)
+  set(_wizza_gpu_include_directories ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
 endif()
 
 # ---- Compiler Warning & Artifact Interfaces ----------------------------------
@@ -264,7 +286,7 @@ add_library(wizza_core STATIC
 )
 target_include_directories(wizza_core PUBLIC include)
 target_compile_definitions(wizza_core PUBLIC WIZZA_HAVE_DFLASH2=1)
-target_link_libraries(wizza_core PUBLIC wizza_warnings CUDA::cudart ${CMAKE_DL_LIBS})
+target_link_libraries(wizza_core PUBLIC wizza_warnings ${_wizza_gpu_runtime_target} ${CMAKE_DL_LIBS})
 
 # ---- 5. wizza_pf_fp4 (Optional CUDA 13.0+ Blackwell FP4 Kernels / Stubs) ----
 set(_wizza_fp4_archs)
@@ -282,7 +304,7 @@ if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
   list(REMOVE_DUPLICATES _wizza_fp4_archs)
 endif()
 
-if(_wizza_fp4_archs)
+if(_wizza_fp4_archs AND NOT WIZZA_ENABLE_HIP)
   add_library(wizza_pf_fp4 STATIC
     src/prefill/moe_fp4_tc.cu
     src/prefill/dense_fp4_tc.cu
@@ -303,7 +325,7 @@ else()
   )
 endif()
 target_include_directories(wizza_pf_fp4 PUBLIC include PRIVATE third_party/ggml)
-target_link_libraries(wizza_pf_fp4 PUBLIC wizza_quant CUDA::cudart)
+target_link_libraries(wizza_pf_fp4 PUBLIC wizza_quant ${_wizza_gpu_runtime_target})
 
 # ---- 6. wizza_kernels (Qwen4-35B-A3B Native NVIDIA CUDA Kernels) ------------
 add_library(wizza_kernels STATIC
@@ -364,6 +386,16 @@ add_library(wizza_kernels STATIC
   src/ngram/ple_reader.cpp
   src/platform/direct_file.cpp
 )
+if(WIZZA_ENABLE_HIP)
+  target_sources(wizza_kernels PRIVATE
+    src/kernels/hip/hip_unsloth_wmma.cu
+    src/kernels/hip/hip_unsloth_dp4a.cu)
+  # FMA contraction changes the Q8_K tie rounding and the embedding gather.
+  set_source_files_properties(
+    src/kernels/cuda/elementwise.cu
+    src/kernels/cuda/quantize_act.cu
+    PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+endif()
 target_include_directories(wizza_kernels PRIVATE third_party/ggml)
 target_link_libraries(wizza_kernels PUBLIC wizza_core wizza_artifact wizza_pf_fp4)
 
@@ -375,6 +407,7 @@ if(WIZZA_HOST_X86)
   endif()
 endif()
 
+if(NOT WIZZA_ENABLE_HIP)
 set_source_files_properties(
   src/kernels/cuda/native_mmvq.cu
   src/kernels/cuda/native_bf16.cu
@@ -392,6 +425,7 @@ set_source_files_properties(
   src/kernels/cuda/native_qsa_score.cu
   PROPERTIES COMPILE_OPTIONS "--use_fast_math"
 )
+endif()
 
 # ---- 7. wizza_engine (Session, Expert Cache, Verify, MTP, DFlash2, ConvCache)
 add_library(wizza_engine STATIC
@@ -416,7 +450,7 @@ add_library(wizza_engine STATIC
   src/core/vmm.cpp
 )
 target_include_directories(wizza_engine PUBLIC include)
-target_link_libraries(wizza_engine PUBLIC wizza_core wizza_kernels wizza_kernels_cpu CUDA::cudart)
+target_link_libraries(wizza_engine PUBLIC wizza_core wizza_kernels wizza_kernels_cpu ${_wizza_gpu_runtime_target})
 
 # ---- 8. wizza_pf_own + wizza_prefill (Fused Qwen4-35B-A3B Prompt Kernels) ---
 # Pascal and earlier have a 4 KiB kernel argument limit even with new nvcc.
@@ -436,31 +470,51 @@ add_library(wizza_pf_own STATIC
   src/prefill/moe_fused.cu
   src/prefill/moe_fused_iq.cu
   src/prefill/moe_helpers.cu
-  src/prefill/mmq_absent.cpp
-)
+  src/prefill/mmq_absent.cpp)
+if(WIZZA_ENABLE_HIP)
+  target_sources(wizza_pf_own PRIVATE src/prefill/moe_f16_kq.cu src/prefill/moe_p1a.cu)
+endif()
 target_include_directories(wizza_pf_own PUBLIC include PRIVATE third_party/ggml)
-target_compile_options(wizza_pf_own PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda -use_fast_math>)
+if(NOT WIZZA_ENABLE_HIP)
+  target_compile_options(wizza_pf_own PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda -use_fast_math>)
+endif()
+if(WIZZA_ENABLE_HIP)
+  target_compile_definitions(wizza_pf_own PRIVATE GGML_USE_HIP=1)
+endif()
 if(MSVC)
   target_compile_options(wizza_pf_own PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/bigobj>)
 endif()
-target_link_libraries(wizza_pf_own PUBLIC wizza_pf_fp4 wizza_quant CUDA::cudart)
-if(TARGET CUDA::cuda_driver)
+target_link_libraries(wizza_pf_own PUBLIC wizza_pf_fp4 wizza_quant ${_wizza_gpu_runtime_target})
+if(NOT WIZZA_ENABLE_HIP AND TARGET CUDA::cuda_driver)
   target_link_libraries(wizza_pf_own PUBLIC CUDA::cuda_driver)
 endif()
 
 add_library(wizza_prefill STATIC
   src/prefill/gemm.cu
   src/prefill/kernels.cu
-  src/prefill/prefill.cpp
-  src/prefill/gdn_chunk.cu
-)
-target_include_directories(wizza_prefill PUBLIC include ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+  src/prefill/prefill.cpp)
+if(NOT WIZZA_ENABLE_HIP)
+  target_sources(wizza_prefill PRIVATE src/prefill/gdn_chunk.cu)
+endif()
+if(WIZZA_ENABLE_HIP)
+  target_sources(wizza_prefill PRIVATE src/prefill/wmma_gemm.cu)
+endif()
+if(WIZZA_ENABLE_HIP AND WIZZA_ROCBLAS_AVAILABLE)
+  target_link_libraries(wizza_prefill PUBLIC roc::rocblas)
+endif()
+target_include_directories(wizza_prefill PUBLIC include ${_wizza_gpu_include_directories})
+if(WIZZA_ENABLE_HIP AND WIZZA_HIPBLASLT_AVAILABLE)
+  target_compile_definitions(wizza_prefill PRIVATE WIZZA_HIPBLASLT_AVAILABLE=1)
+endif()
+if(WIZZA_ENABLE_HIP AND WIZZA_ROCBLAS_AVAILABLE)
+  target_compile_definitions(wizza_prefill PRIVATE WIZZA_ROCBLAS_AVAILABLE=1)
+endif()
 target_compile_definitions(wizza_prefill PUBLIC WIZZA_PREFILL_FUSED=1)
-target_link_libraries(wizza_prefill PUBLIC wizza_engine wizza_pf_own ${_wizza_blas_targets} CUDA::cudart)
+target_link_libraries(wizza_prefill PUBLIC wizza_engine wizza_pf_own ${_wizza_blas_targets} ${_wizza_gpu_runtime_target})
 
 # ---- 9. wizza-engine.exe (Qwen4-35B-A3B Native Inference Binary) ------------
 add_executable(wizza src/program/generate.cpp)
-if(WIZZA_GEOMETRY STREQUAL "q4_lite")
+if(WIZZA_GEOMETRY STREQUAL "q4_lite" AND NOT WIZZA_ENABLE_HIP)
   target_sources(wizza PRIVATE src/program/rtx_tune.cpp)
   target_compile_definitions(wizza PRIVATE WIZZA_RTX_TUNE=1)
 endif()
@@ -469,20 +523,20 @@ if(MSVC)
   target_sources(wizza PRIVATE cmake/wizza-utf8.manifest)
 endif()
 target_include_directories(wizza PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-target_link_libraries(wizza PRIVATE wizza_engine wizza_prefill wizza_spec CUDA::cudart)
+target_link_libraries(wizza PRIVATE wizza_engine wizza_prefill wizza_spec ${_wizza_gpu_runtime_target})
 
 # Optional GPU regression test. Keep it out of normal release builds.
 if(WIZZA_GEOMETRY STREQUAL "flash_next")
   add_executable(check_flashnext_cuda EXCLUDE_FROM_ALL tests/flashnext_cuda.cpp)
   target_include_directories(check_flashnext_cuda PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-  target_link_libraries(check_flashnext_cuda PRIVATE wizza_engine wizza_prefill wizza_spec CUDA::cudart)
+  target_link_libraries(check_flashnext_cuda PRIVATE wizza_engine wizza_prefill wizza_spec ${_wizza_gpu_runtime_target})
 endif()
 
 if(WIZZA_GEOMETRY MATCHES "^(q4_lite|flash_next)$")
   add_executable(check_expert_cuda EXCLUDE_FROM_ALL tests/flashnext_cuda.cpp)
   target_include_directories(check_expert_cuda PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-  target_link_libraries(check_expert_cuda PRIVATE wizza_engine wizza_prefill wizza_spec CUDA::cudart)
+  target_link_libraries(check_expert_cuda PRIVATE wizza_engine wizza_prefill wizza_spec ${_wizza_gpu_runtime_target})
   add_executable(check_mixed_cuda EXCLUDE_FROM_ALL tests/mixed_cuda.cpp)
   target_include_directories(check_mixed_cuda PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-  target_link_libraries(check_mixed_cuda PRIVATE wizza_engine wizza_prefill wizza_spec CUDA::cudart)
+  target_link_libraries(check_mixed_cuda PRIVATE wizza_engine wizza_prefill wizza_spec ${_wizza_gpu_runtime_target})
 endif()
