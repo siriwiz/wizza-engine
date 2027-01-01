@@ -61,6 +61,18 @@ Open [Studio](http://127.0.0.1:8090/) or point an OpenAI-compatible client at `h
 
 [Qwen4 benchmark](benchmarks/qwen4-iq4-xs-native-high.json) · [Hardware tuning](docs/hardware-tuning.md) · [Desktop and LAN](desktop/electron/README.md) · [DFlash2 sources](docs/provenance.md#built-in-draft-weights)
 
+### Optional workload profiles
+
+`tools/bench_profiles.py` is a standalone benchmark client for an already running server. It does not change startup, AutoTune or model files.
+
+```bash
+python tools/bench_profiles.py --profile chat
+python tools/bench_profiles.py --profile long-context --contexts 8k,32k --repeat 3 --output long.json
+python tools/bench_profiles.py --profile all --output profiles.json
+```
+
+Profiles cover short chat, long-context prefill with a needle and warm follow-up, an offline agentic tool conversation, parallel 2/4 requests, and optional quality checks with `--baseline` comparison. Use `--base-url` for a different port and set `WIZZA_API_KEY` if auth is enabled. Results print as a small card and one-line summary, and `--output` or `--json` emits the full JSON.
+
 ## Credits
 
 - **Engine** · [siriwiz](https://github.com/siriwiz) · [Strata](https://github.com/Niko1221/Strata) ([Niko1221](docs/licenses/Strata-MIT.txt), [JetBrains](LICENSE)) · [ggml](native-v2/runtime/third_party/ggml/LICENSE) · [llama.cpp](docs/licenses/ggml-legacy-MIT.txt)
