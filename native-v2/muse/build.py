@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 
-ALL_SMS = (75, 86, 89, 120)
+ALL_SMS = (75, 80, 86, 89, 90, 120)
 RTX_SMS = (75, 86, 89, 120)
 
 
@@ -57,12 +57,39 @@ def _select_targets():
     return targets
 
 
+def _supports_sm120a():
+    try:
+        with tempfile.TemporaryDirectory(prefix="wizza-sm120a-") as td:
+            src = Path(td) / "probe.cu"
+            src.write_text(
+                "#include <stdint.h>\n"
+                "__global__ void p(float *o){\n"
+                "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__>=1200) && defined(__CUDA_ARCH_FEAT_SM120_ALL)\n"
+                "float d0=0,d1=0,d2=0,d3=0,c0=0,c1=0,c2=0,c3=0;uint32_t a=0,b=0,s=0x7f7f7f7fu;\n"
+                "asm volatile(\"mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::2X.f32.e2m1.e2m1.f32.ue8m0 "
+                "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%11,%12,%13},{%14},{0,0},{%15},{0,0};\\n\""
+                ":\"=f\"(d0),\"=f\"(d1),\"=f\"(d2),\"=f\"(d3):\"r\"(a),\"r\"(a),\"r\"(a),\"r\"(a),\"r\"(b),\"r\"(b),"
+                "\"f\"(c0),\"f\"(c1),\"f\"(c2),\"f\"(c3),\"r\"(s),\"r\"(s));\n"
+                "if(!threadIdx.x)o[0]=d0+d1+d2+d3;\n"
+                "#endif\n}\n",
+                encoding="ascii",
+            )
+            r = subprocess.run(
+                ["nvcc", "-std=c++17", "-c", "-gencode=arch=compute_120a,code=sm_120a", str(src), "-o", str(Path(td) / "probe.o")],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            return r.returncode == 0
+    except Exception:
+        return False
+
+
 def main():
     d = Path(__file__).resolve().parent
     dest = Path(os.environ.get("WIZZA_MUSE_OUTPUT", d.parents[1] / "bin/muse-native-v2")).resolve()
     dest.mkdir(exist_ok=True, parents=True)
 
     targets = _select_targets()
+    use_sm120a = (120 in targets) and _supports_sm120a()
     threads = os.environ.get("NVCC_THREADS", "4" if os.name == "nt" else "0")
     flags = ["nvcc", "-std=c++17", "-O3", "--use_fast_math", f"--threads={threads}"]
     if os.name == "nt":
@@ -72,6 +99,8 @@ def main():
 
     for sm in targets:
         flags.append(f"-gencode=arch=compute_{sm},code=sm_{sm}")
+    if use_sm120a:
+        flags.append("-gencode=arch=compute_120a,code=sm_120a")
     ptx_sm = max(targets)
     flags.append(f"-gencode=arch=compute_{ptx_sm},code=compute_{ptx_sm}")
 
@@ -79,7 +108,8 @@ def main():
     if probe:
         flags.append("-DWIZZA_MUSE_TEST")
 
-    print(f"[wizza-muse] Building {'probe' if probe else 'muse'} | SMs={targets} (+PTX {ptx_sm}) -> {dest}", flush=True)
+    a_tag = " (+sm_120a FP4)" if use_sm120a else ""
+    print(f"[wizza-muse] Building {'probe' if probe else 'muse'} | SMs={targets}{a_tag} (+PTX {ptx_sm}) -> {dest}", flush=True)
     with tempfile.TemporaryDirectory(prefix="wizza-muse-") as td:
         temp = Path(td)
         name = ("probe" if probe else "muse") + (".dll" if os.name == "nt" else ".so")

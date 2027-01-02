@@ -11,8 +11,9 @@
 #view-preferences #approval-modes [data-mode="full-access"][aria-pressed=true] span{color:var(--access-ink)}
 #view-preferences #approval-modes [data-mode="full-access"][aria-pressed=true]{border-color:var(--access-ink);background:color-mix(in srgb,var(--access-ink) 6%,var(--surface))}
 #approval-modes [data-mode="full-access"][aria-pressed=true] i{background:var(--access-ink);border-color:var(--access-ink)}
-#wz-tool-menu #wz-return-ask{color:var(--access-ink)}
-#wz-tool-menu #wz-return-ask[hidden]{display:none!important}
+#wz-tool-menu #wz-permissions [data-permission=full-access] { color:var(--access-ink) }
+#wz-tool-menu #wz-manage { margin-top:4px;gap:10px;color:var(--sub) }
+#wz-footer #wz-tools[aria-expanded=true] { background:var(--hover);color:var(--ink) }
 @container desk (min-width:901px) and (max-width:1040px){#approval-modes{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @container conversation (max-width:505px){:root[data-approval="full-access"] #wz-tools svg:last-child{display:none}}
 

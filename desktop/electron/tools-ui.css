@@ -1,9 +1,37 @@
 #wz-footer #wz-tools{anchor-name:--tools;justify-self:end;color:var(--sub)}
-#wz-tools svg:last-child{width:11px}
+#wz-tools svg:last-child{width:12px}
+#wz-tools svg:first-child{width:14px}
 #wz-tool-menu{position-anchor:--tools;right:anchor(right);bottom:anchor(top)}
-#wz-tool-menu #wz-agent{border:0;margin:0}
-#wz-tool-menu:popover-open{width:min(218px,82vw)}
-#wz-tool-menu #wz-manage{border-top:1px solid var(--line);margin-top:4px;border-radius:0 0 7px 7px}
+#workspace .composer #wz-chat-mode{
+  anchor-name:--chat-mode;display:flex;align-items:center;gap:6px;flex:none;
+  height:32px;padding:0 9px;border:0;border-radius:9px;color:var(--ink);
+  font-size:12.5px;font-weight:550;background:transparent
+}
+#workspace .composer #wz-chat-mode:is(:enabled:hover,[aria-expanded=true]){background:var(--hover)}
+#wz-chat-mode[data-mode=Agent] svg:first-child{color:var(--accent)}
+#wz-chat-mode svg:last-child,#wz-tools svg:last-child{width:12px;color:var(--sub);transition:rotate 180ms ease-out}
+:is(#wz-chat-mode,#wz-tools)[aria-expanded=true] svg:last-child{rotate:180deg}
+#wz-mode-menu{
+  position:fixed;position-anchor:--chat-mode;inset:auto;bottom:anchor(top);left:anchor(left);
+  position-try-fallbacks:flip-inline,flip-block;margin:6px 0;padding:5px;width:158px;
+  border-radius:12px;border:1px solid var(--edge);background:var(--panel);color:var(--ink)
+}
+#wz-tool-menu:popover-open{width:194px;padding:4px}
+#wz-mode-menu button,#wz-tool-menu #wz-permissions button,#wz-tool-menu #wz-manage{
+  display:flex;align-items:center;gap:10px;justify-content:flex-start;white-space:nowrap;
+  width:100%;height:29px;padding:0 9px;border:0;border-radius:7px;
+  font-size:12.5px;font-weight:480;color:var(--ink)
+}
+#wz-mode-menu button{height:32px}
+#wz-mode-menu button:hover,#wz-mode-menu button[aria-pressed=true],
+#wz-tool-menu #wz-permissions button:is(:hover,[aria-pressed=true]){background:var(--hover)}
+:is(#wz-mode-menu,#wz-permissions) button svg:last-child{margin-left:auto;width:14px;visibility:hidden}
+:is(#wz-mode-menu,#wz-permissions) button[aria-pressed=true] svg:last-child{visibility:visible;color:var(--accent)}
+#wz-mode-menu button:focus-visible{outline:1px solid var(--quiet);outline-offset:-1px}
+@container conversation (max-width:405px){
+  #workspace .composer #wz-chat-mode{padding-inline:5px;gap:4px}
+  #wz-chat-mode svg:first-child{display:none}
+}
 #wz-mcp{width:min(530px,90vw);max-height:86vh;border:1px solid var(--edge);background:var(--panel);color:var(--ink);border-radius:16px;padding:20px;font:13px/1.55 var(--sans)}
 #wz-mcp>div,#wz-servers>div{display:flex;align-items:center;justify-content:space-between;gap:8px}
 #wz-servers>div{border-bottom:1px solid var(--line);padding:9px 0}

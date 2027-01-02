@@ -16,7 +16,8 @@ document.addEventListener('DOMContentLoaded', () => {
     search:'M10 4a6 6 0 1 0 0 12 6 6 0 1 0 0-12m4.5 10.5 6 6',
     error:'M12 3a9 9 0 1 0 0 18 9 9 0 1 0 0-18M12 8v5m0 3h.01',
     memory:'M12 6a4 4 0 0 0-8 1 5 5 0 0 0 0 9 4 4 0 0 0 8 2V6a4 4 0 0 1 8 1 5 5 0 0 1 0 9 4 4 0 0 1-8 2',
-    agent:'M4 5h5v5H4zM15 14h5v5h-5zM9 7.5h5a3.5 3.5 0 0 1 3.5 3.5v3M4 17h5m-2.5-2.5v5',
+    chat:'M7 18l-4 3V6a3 3 0 0 1 3-3h12a3 3 0 0 1 3 3v9a3 3 0 0 1-3 3H7Z',
+    agent:'M12 7V3m-1 0h2M8 7h8a4 4 0 0 1 4 4v5a4 4 0 0 1-4 4H8a4 4 0 0 1-4-4v-5a4 4 0 0 1 4-4ZM1.5 12v3m21-3v3M9 12v3m6-3v3',
     plan:'m3 6 1.5 1.5L8 4m3 2h10M3 12l1.5 1.5L8 10m3 2h10M4 18h2m5 0h10',
     activity:'M2 12h5l3-8 4 16 3-8h5',
     preview:'M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zM3 9h18M7 6.5h.2M10 6.5h.2',
@@ -124,6 +125,7 @@ document.addEventListener('DOMContentLoaded', () => {
       try{localStorage.setItem('wizza.agent','on');}catch{}
     } else delete session.project;
     ui.persist();
+    ui.refreshSessionList();
     menu.hidePopover();
     syncAgent();
   }
@@ -145,16 +147,21 @@ document.addEventListener('DOMContentLoaded', () => {
       return b;
     }));
   };
-  $('wz-choose').onclick=async()=>{
+  async function chooseFolder(onSelected){
+    if(choosing||ui.streaming())return ui.toast('Wait for the current task to finish.');
+    if(!ui.local())return ui.toast('Connect to the local engine to use a workspace folder.');
     const session=ui.session();
     choosing=true;
     folderState();
     try {
       const data=await project('choose');
       if(data.error)ui.toast(data.error);
-      if(data.project && session===ui.session())connect(data.project);
-    }finally{choosing=false;folderState();}
-  };
+      if(data.project && session===ui.session() && !ui.streaming())onSelected(data.project);
+    }catch{ui.toast('Could not open the workspace folder.');}
+    finally{choosing=false;folderState();}
+  }
+  ui.chooseFolder=chooseFolder;
+  $('wz-choose').onclick=()=>chooseFolder(connect);
   $('wz-disconnect').onclick=()=>connect(null);
   function review({name,before,after},signal) {
     return new Promise(resolve=>{
@@ -176,23 +183,56 @@ document.addEventListener('DOMContentLoaded', () => {
       dialog.showModal();
     });
   }
+  const plain=$('wz-chat'), modeButton=$('wz-chat-mode'), modeMenu=$('wz-mode-menu');
+  for(const [trigger,popup] of [[modeButton,modeMenu],[$('wz-tools'),$('wz-tool-menu')]]){
+    popup.ontoggle=()=>{
+      const open=popup.matches(':popover-open');
+      trigger.setAttribute('aria-expanded',String(open));
+      if(open)popup.querySelector('[aria-pressed=true]:enabled')?.focus({preventScroll:true});
+    };
+    popup.onkeydown=e=>{
+      if(!['ArrowUp','ArrowDown','Home','End'].includes(e.key))return;
+      const list=[...popup.querySelectorAll('button:enabled')];
+      if(!list.length)return;
+      e.preventDefault();
+      const i=list.indexOf(document.activeElement);
+      const next=e.key==='Home'?0:e.key==='End'?list.length-1:(i+(e.key==='ArrowDown'?1:-1)+list.length)%list.length;
+      list[next].focus();
+    };
+  }
   function syncAgent() {
     folderState();
-    agent.disabled=ui.streaming() || !ui.local();
-    window.WizzaTools.refresh(ui.session(),ui.local(),agentOn);
-    $('wz-disconnect').disabled=ui.streaming();
-    agent.setAttribute('aria-pressed',String(ui.local() && agentOn));
-    agent.title=!ui.local()?'Agent tools require local Wizza':agentOn?'Agent on · Plans and preview files. Click for plain chat.':'Agent off · Click to enable plans and preview files.';
-    chat.classList.toggle('wz-local',ui.local());
+    const local=ui.local(), running=ui.streaming(), enabled=local&&agentOn;
+    agent.disabled=running||!local;
+    plain.disabled=running;
+    $('wz-disconnect').disabled=running;
+    plain.setAttribute('aria-pressed',String(!enabled));
+    agent.setAttribute('aria-pressed',String(enabled));
+    modeButton.disabled=running||!local;
+    const name=enabled?'Agent':'Chat';
+    if(modeButton.dataset.mode!==name){
+      modeButton.dataset.mode=name;
+      modeButton.innerHTML=icon(enabled?'agent':'chat')+'<span>'+name+'</span>'+icon('down');
+      modeButton.setAttribute('aria-label','Chat mode: '+name);
+    }
+    if(!local)modeButton.title='Agent tools require local Wizza';
+    else if(modeButton.hasAttribute('title'))modeButton.removeAttribute('title');
+    chat.classList.toggle('wz-local',local);
+    window.WizzaTools.refresh(ui.session(),local,enabled);
   }
-  agent.onclick=()=>{
-    agentOn=!agentOn;
-    try { localStorage.setItem('wizza.agent',agentOn?'on':'off'); } catch {}
+  function setAgent(on){
+    if(modeMenu.matches(':popover-open')){modeMenu.hidePopover();modeButton.focus();}
+    if(ui.streaming()||!ui.local()||agentOn===on)return;
+    agentOn=on;
+    try { localStorage.setItem('wizza.agent',on?'on':'off'); } catch {}
     syncAgent();
-  };
+  }
+  plain.onclick=()=>setAgent(false);
+  agent.onclick=()=>setAgent(true);
   ui.startRun=(session,msg,local,signal)=>{
     menu.hidePopover();
     $('wz-tool-menu').hidePopover();
+    modeMenu.hidePopover();
     active=msg;
     paintPlan();
     syncAgent();
@@ -781,7 +821,10 @@ document.addEventListener('DOMContentLoaded', () => {
     tab=page;
     panel.hidden=!page;
     $('wz-preview-header').hidden=!page;
-    $('wz-preview').setAttribute('aria-expanded',String(!!page));
+    const trigger=$('wz-preview');
+    trigger.setAttribute('aria-expanded',String(!!page));
+    trigger.title=page?'Hide preview tabs':'Show preview tabs';
+    trigger.setAttribute('aria-label',trigger.title);
     stage.replaceChildren();
     if(page==='preview') paintPreview();
     if(!page) expand(false);
@@ -815,6 +858,13 @@ document.addEventListener('DOMContentLoaded', () => {
     ui.refreshUsage(ui.telemetry());
   }
   new MutationObserver(syncChat).observe(list,{childList:true});
+  // Switching between two blank conversations does not mutate the message list.
+  new MutationObserver(()=>{
+    if(!ui.session().messages.length) {
+      if(current!==ui.session())syncChat();
+      else syncAgent();
+    }
+  }).observe($('sessionList'),{childList:true});
   new MutationObserver(()=>{$('wz-preview').hidden=!items.length || !chat.classList.contains('active');if(!chat.classList.contains('active'))ui.closeWorkspace();}).observe(chat,{attributes:true,attributeFilter:['class']});
   new MutationObserver(syncAgent).observe($('privacy'),{childList:true});
   syncChat();

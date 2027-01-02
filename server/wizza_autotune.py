@@ -1328,9 +1328,19 @@ def _auto_tune_qwen4_native(
     fam_tag = "flashnext" if is_flash else "qwen4"
     fam_dir = _library.library(wizza_root) / "_shared" / ("qwen38-flashnext" if is_flash else "qwen4-35b-a3b")
 
-    primary = hw.gpus[0] if hw.gpus else None
+    primary, peers = _pick_primary_gpu(hw.gpus, int(cfg.get("gpu") or 0)) if hw.gpus else (None, [])
     vram_gib = primary.vram_total_gib if primary else 12.0
-    default_ctx = 65536 if vram_gib < 10.0 else (131072 if is_flash else 262144)
+    ram_gib = float(hw.ram_total_gib or 0.0)
+    cc = primary.cc if primary else 89
+    is_low_vram = vram_gib < 10.0
+    is_low_ram = ram_gib < 20.0
+    is_high_vram = vram_gib >= 20.0
+    if is_low_vram:
+        default_ctx = 32768 if (is_flash and is_low_ram) else 65536
+    elif is_high_vram:
+        default_ctx = 262144
+    else:
+        default_ctx = 131072 if is_flash else 262144
     req_ctx = int(cfg.get("qwen4_native_ctx") or min(int(cfg.get("max_context") or default_ctx), default_ctx))
     if spec.context_length:
         if cfg.get("qwen4_native_ctx") and req_ctx > int(spec.context_length):
@@ -1402,10 +1412,19 @@ def _auto_tune_qwen4_native(
     cfg = dict(cfg)
     env = {str(k): str(v) for k, v in (cfg.get("env") or {}).items()}
     if enabled and primary and primary.cc >= 75:
+        env.setdefault("WIZZA_GPU_CC", str(cc))
+        env.setdefault("WIZZA_SM89_PERF", "1" if cc == 89 else "0")
+        env.setdefault("WIZZA_L2_PF", "1" if cc in (89, 90) else "0")
+        env.setdefault("WIZZA_GDN_TC", "1" if cc >= 80 else "0")
         env.setdefault("WIZZA_RTX_PROFILE", os.getenv("WIZZA_RTX_PROFILE") or "micro")
         rtx_profile = env["WIZZA_RTX_PROFILE"].strip().lower()
         if rtx_profile == "micro":
-            env.setdefault("WIZZA_RTX_TARGET_ROWS", "16")
+            if is_low_vram:
+                env.setdefault("WIZZA_RTX_TARGET_ROWS", "8")
+                env.setdefault("WIZZA_VRAM_RESERVE_MIB", "448")
+                env.setdefault("WIZZA_PREFILL_LEND_PCT", "95")
+            else:
+                env.setdefault("WIZZA_RTX_TARGET_ROWS", "16")
             env.setdefault("WIZZA_FUSE_HITS", "1")
             env.setdefault("WIZZA_VERIFY_ROW_BITS", "1")
             env.setdefault("WIZZA_VERIFY_COLD_ONLY", "1")
@@ -1413,26 +1432,33 @@ def _auto_tune_qwen4_native(
             env.setdefault("WIZZA_V3_UNION", "1")
             env.setdefault("WIZZA_DF2_CHAIN_FULL", "1")
             env.setdefault("WIZZA_FUSE_WAIT", "1")
+            if is_low_ram:
+                env.setdefault("WIZZA_PLE_IO", "direct")
+                env.setdefault("WIZZA_PLE_BG_WARM", "0")
+                env.setdefault("WIZZA_CONV_CACHE_MIB", "512")
+                env.setdefault("WIZZA_CONV_MIN_FREE_MIB", "2048")
             if is_flash:
                 # 48L IQ2_XS keeps its neural DFlash2 window intact while taking micro miss-overlap & M12/M16 chaining.
                 env.setdefault("WIZZA_V3_VERIFY_WINDOW", "0")
-                if primary.cc >= 80:
+                if cc >= 80:
                     env.setdefault("WIZZA_GDN_TC_NP", "2")
-                if 10.5 <= vram_gib <= 16.5:
+                if vram_gib >= 10.5:
                     free_ok = (primary.vram_free_mib < 0) or (primary.vram_free_mib >= primary.vram_total_mib * 0.78)
                     env.setdefault("WIZZA_MICRO_FLASH_RESERVE_MIB", "512" if free_ok else "640")
-                if hw.ram_total_gib >= 60.0:
+                if ram_gib >= 60.0:
                     env.setdefault("WIZZA_MICRO_FLASH_PLE_IO", "mmap")
             else:
                 env.setdefault("WIZZA_V3_VERIFY_WINDOW", "1")
-                if hw.ram_total_gib >= 48.0 and 10.5 <= vram_gib <= 16.5:
+                if ram_gib >= 48.0 and vram_gib >= 10.5:
                     free_ok = (primary.vram_free_mib < 0) or (primary.vram_free_mib >= primary.vram_total_mib * 0.80)
                     env.setdefault("WIZZA_MICRO_Q4_PLE_IO", "ram")
                     env.setdefault("WIZZA_MICRO_Q4_RESERVE_MIB", "480" if free_ok else "512")
                     env.setdefault("WIZZA_DRAFT_CONF", "0.26")
+        if len(peers) >= 1:
+            env.setdefault("WIZZA_Q4_PEER", "auto")
     else:
         rtx_profile = env.get("WIZZA_RTX_PROFILE", "balanced")
-    ple_label = (
+    ple_label = env.get("WIZZA_PLE_IO") or (
         env.get("WIZZA_MICRO_FLASH_PLE_IO", "direct-mmap")
         if is_flash
         else env.get("WIZZA_MICRO_Q4_PLE_IO", "direct-mmap")
@@ -1468,7 +1494,7 @@ def _auto_tune_qwen4_native(
     changes.append(
         f"100% Wizza Native {fam_tag} CUDA ({trunk}L, profile={rtx_profile}) · "
         f"{'AutoPack BF16-Vec8 · ' if pack_dir else ''}30 formats · "
-        + (f"M{env.get('WIZZA_RTX_TARGET_ROWS', '16')} verify + CPU overlap" if df_pack else "target only")
+        + (f"M{env.get('WIZZA_RTX_TARGET_ROWS', '8' if is_low_vram else '16')} verify + CPU overlap" if df_pack else "target only")
     )
     rep = AutoTuneReport(
         enabled=enabled,
@@ -1477,17 +1503,17 @@ def _auto_tune_qwen4_native(
         ram_tier=f"{int(hw.ram_total_gib)}GB-RAM",
         arch_tier=primary.arch_label if primary else "CUDA",
         primary_gpu_index=primary.index if primary else 0,
-        multi_gpu_indices=[g.index for g in hw.gpus[1:]] if len(hw.gpus) > 1 else [],
+        multi_gpu_indices=list(peers),
         cuda_source=hw.cuda_source,
         kv_mode=({"int8":"int8","auto-int8":"auto-int8"}.get(os.getenv("WIZZA_Q4_KV",""),"int8")
                  if os.getenv("WIZZA_Q4_PIPELINE") == "1" else "int8"),
         max_context=req_ctx,
-        prefill_chunk=("auto:8192" if vram_gib < 11 else ("auto:16384" if is_flash else "auto:24576")),
-        prefill_ring=(f"RTX-{rtx_profile.upper()} M{env.get('WIZZA_RTX_TARGET_ROWS', '16')}" if df_pack else "Direct"),
+        prefill_chunk=("auto:8192" if vram_gib < 11.0 else (("auto:24576" if is_flash else "auto:32768") if vram_gib >= 23.0 else ("auto:16384" if is_flash else "auto:24576"))),
+        prefill_ring=(f"RTX-{rtx_profile.upper()} M{env.get('WIZZA_RTX_TARGET_ROWS', '8' if is_low_vram else '16')}" if df_pack else "Direct"),
         drafter_label=label,
-        gdn_tc_label=f"GDN-TC NP={env.get('WIZZA_GDN_TC_NP', '2')} + V3 Union",
+        gdn_tc_label=(f"GDN-TC NP={env.get('WIZZA_GDN_TC_NP', '2')} + V3 Union" if cc >= 80 else "DP4A + V3 Union"),
         ple_io=ple_label,
-        conv_cache_mib=0,
+        conv_cache_mib=int(env.get("WIZZA_CONV_CACHE_MIB", "0")),
         changes=changes,
         warnings=warnings,
         hardware=hw,
@@ -1584,11 +1610,23 @@ def _auto_tune_universal_gguf(
     if cfg.get("family") == "nemochonk":
         if not _has_native_nemo(wizza_root):
             raise ValueError("Missing Wizza Nano CUDA library. Build native-v2/nemo/build.py")
-        if not primary or len(hw.gpus) != 1 or primary.cc < 75:
-            raise ValueError("Nemo Native v2 needs one visible CUDA GPU with SM 75 or newer")
+        if not primary or primary.cc < 75:
+            raise ValueError("Nemo Native v2 needs a visible CUDA GPU with SM 75 or newer")
         if not model_path or not model_path.is_file() or model_spec.arch != "nemochonk":
             raise ValueError("Expected NemoChonk Nano GGUF")
-        ctx = int(cfg.get("max_context") or 131072)
+        vram_gib = primary.vram_total_gib
+        if not cfg.get("max_context"):
+            if vram_gib < 10.0:
+                default_ctx = 32768
+            elif vram_gib < 20.0:
+                default_ctx = 131072
+            else:
+                default_ctx = 262144 if hw.ram_total_gib >= 48.0 else 131072
+            ctx = default_ctx
+            if model_spec.context_length:
+                ctx = min(ctx, int(model_spec.context_length))
+        else:
+            ctx = int(cfg["max_context"])
         choice = os.getenv("WIZZA_NEMO_DRAFT", "pack")
         draft = None
         mode = os.getenv("WIZZA_NEMO_DFLASH2", "auto").strip().lower()
@@ -1607,32 +1645,44 @@ def _auto_tune_universal_gguf(
         nemo_env.setdefault("WIZZA_RTX_PROFILE", os.getenv("WIZZA_RTX_PROFILE") or "micro")
         nemo_env.setdefault("WIZZA_NEMO_KV", os.getenv("WIZZA_NEMO_KV") or "auto")
         nemo_env.setdefault("WIZZA_NEMO_LOOKAHEAD", os.getenv("WIZZA_NEMO_LOOKAHEAD") or "0")
-        nemo_env.setdefault("WIZZA_NEMO_PREFILL_MAX", os.getenv("WIZZA_NEMO_PREFILL_MAX") or "32")
+        nemo_env.setdefault("WIZZA_NEMO_PREFILL_MAX", os.getenv("WIZZA_NEMO_PREFILL_MAX") or ("16" if vram_gib < 10.0 else "32"))
         nemo_env.setdefault("WIZZA_NEMO_STREAM_PREFILL", os.getenv("WIZZA_NEMO_STREAM_PREFILL") or "auto")
         nemo_env.setdefault("WIZZA_NEMO_CPU_SPLIT", os.getenv("WIZZA_NEMO_CPU_SPLIT") or "auto")
         nemo_env.setdefault("WIZZA_NEMO_SUFFIX_CHAIN", os.getenv("WIZZA_NEMO_SUFFIX_CHAIN") or "0")
+        if len(peers) >= 1:
+            nemo_env.setdefault("WIZZA_NEMO_PEER_DEVICE", str(peers[0]))
+            nemo_env.setdefault("WIZZA_NEMO_PEER_AUTO", "1")
+            nemo_env.setdefault("WIZZA_NEMO_GPUS", f"{primary.index},{peers[0]}")
+        nemo_hw = [primary.name, primary.uuid, primary.cc, primary.vram_total_mib,
+                   primary.vram_free_mib // 2048, primary.pcie_gen, primary.pcie_width,
+                   hw.cpu_brand, hw.logical_cores, round(hw.ram_total_gib)]
+        if peers:
+            by_idx = {g.index: g for g in hw.gpus}
+            nemo_hw.append([[idx, by_idx[idx].uuid, by_idx[idx].cc, by_idx[idx].vram_total_mib] for idx in peers if idx in by_idx])
         cfg.update(nemo_race=race, nemo_verify_pack=verify_only, nemo_runtime="wizza-nano-1",
-                   nemo_hardware=[primary.name, primary.uuid, primary.cc, primary.vram_total_mib,
-                                  primary.vram_free_mib // 2048, primary.pcie_gen, primary.pcie_width,
-                                  hw.cpu_brand, hw.logical_cores, round(hw.ram_total_gib)],
+                   nemo_hardware=nemo_hw,
                    engine_kind="nemo_native", exe=NATIVE.as_posix(),
                    nemo_target=str(model_path), nemo_draft=draft, max_context=ctx,
                    rtx_profile=nemo_env["WIZZA_RTX_PROFILE"], env=nemo_env,
                    drafter_label=label, args=["-m", str(model_path), "-c", str(ctx)])
-        kv_desc = "Q8_0/auto KV" if nemo_env["WIZZA_NEMO_KV"] == "auto" else f"{nemo_env['WIZZA_NEMO_KV'].upper()} KV"
+        if nemo_env["WIZZA_NEMO_KV"] == "auto":
+            kv_desc = "Q4_0/auto KV" if (vram_gib < 10.0 and ctx >= 16384) else "Q8_0/auto KV"
+        else:
+            kv_desc = f"{nemo_env['WIZZA_NEMO_KV'].upper()} KV"
         pf_disp = nemo_env["WIZZA_NEMO_STREAM_PREFILL"]
         if pf_disp == "auto":
             # The CUDA loader finalizes this ceiling after allocating the target.
-            ceiling = 1024 if primary.vram_total_gib < 11 else (4096 if ctx >= 6144 else 2048)
+            ceiling = 512 if vram_gib < 10.0 else (4096 if (vram_gib >= 20.0 or ctx >= 6144) else 2048)
             pf_disp = f"auto (up to {min(ceiling,ctx)})"
-        changes.append(f"Wizza Nano (profile={nemo_env['WIZZA_RTX_PROFILE']}) · stream prefill {pf_disp} · INT8 TC · {kv_desc} · AVX-512 VNNI split")
+        tc_lbl = "INT8 TC + AVX-512 VNNI Split" if primary.cc >= 80 else "DP4A + AVX-512 VNNI Split"
+        changes.append(f"Wizza Nano (profile={nemo_env['WIZZA_RTX_PROFILE']}) · stream prefill {pf_disp} · {tc_lbl} · {kv_desc}")
         return cfg, AutoTuneReport(
-            enabled=True, preset_kind="nemochonk", vram_tier=f"{round(primary.vram_total_gib)}GB",
+            enabled=True, preset_kind="nemochonk", vram_tier=f"{round(vram_gib)}GB",
             ram_tier=f"{int(hw.ram_total_gib)}GB-RAM", arch_tier=primary.arch_label,
-            primary_gpu_index=primary.index, multi_gpu_indices=[], cuda_source=hw.cuda_source,
+            primary_gpu_index=primary.index, multi_gpu_indices=list(peers), cuda_source=hw.cuda_source,
             kv_mode=nemo_env["WIZZA_NEMO_KV"], max_context=ctx, prefill_chunk=pf_disp,
             prefill_ring=f"RTX-{nemo_env['WIZZA_RTX_PROFILE'].upper()}",
-            drafter_label=label, gdn_tc_label="INT8 TC + AVX-512 VNNI Split", ple_io="none", conv_cache_mib=0,
+            drafter_label=label, gdn_tc_label=tc_lbl, ple_io="none", conv_cache_mib=0,
             changes=changes, warnings=warnings, hardware=hw)
 
     muse_engine = os.getenv("WIZZA_MUSE_ENGINE", "auto").strip().lower() or "auto"
@@ -1645,11 +1695,23 @@ def _auto_tune_universal_gguf(
         if not _has_native_muse(wizza_root):
             if not allow_legacy_llama:
                 raise ValueError("Missing Wizza Muse Native CUDA library. Build native-v2/muse/build.py (llama.cpp fallback disabled)")
-        elif not primary or len(hw.gpus) != 1 or primary.cc < 75:
+        elif not primary or primary.cc < 75:
             if not allow_legacy_llama:
-                raise ValueError("Wizza Muse Native v2 currently requires one visible CUDA GPU with SM 75 or newer (llama.cpp fallback disabled)")
+                raise ValueError("Wizza Muse Native v2 requires a visible CUDA GPU with SM 75 or newer (llama.cpp fallback disabled)")
         else:
-            ctx = int(cfg.get("max_context") or cfg.get("muse_context") or 65536)
+            vram_gib = primary.vram_total_gib
+            if cfg.get("max_context") or cfg.get("muse_context"):
+                ctx = int(cfg.get("max_context") or cfg.get("muse_context"))
+            elif vram_gib < 7.0:
+                ctx = 16384
+            elif vram_gib < 10.0:
+                ctx = 32768
+            elif vram_gib < 20.0:
+                ctx = 65536
+            elif vram_gib >= 32.0:
+                ctx = 262144
+            else:
+                ctx = 131072
             if model_spec.context_length:
                 ctx = min(ctx, model_spec.context_length)
             if ctx > 262144 and not allow_legacy_llama:
@@ -1672,9 +1734,6 @@ def _auto_tune_universal_gguf(
                         cand = _resolve_model_path(cfg["muse_auto_draft"], wizza_root)
                         if cand and cand.is_file():
                             chosen_draft = cand
-                    # On 6/8 GB GPUs, avoid draft unless explicitly forced so target stays max GPU-resident.
-                    if chosen_draft and primary.vram_total_gib < 10.0 and df_mode != "1":
-                        chosen_draft = None
                     if chosen_draft:
                         try:
                             from wizza_dflash_match import compatible
@@ -1683,24 +1742,41 @@ def _auto_tune_universal_gguf(
                                 chosen_draft = None
                         except Exception:
                             chosen_draft = None
-                label = "Wizza Muse CUDA · DFlash2 (adaptive 3..15)" if chosen_draft else "Wizza Muse CUDA · Direct"
+                muse_race = bool(enabled and chosen_draft and df_mode in ("", "auto"))
+                if muse_race:
+                    label = "Auto · Direct vs DFlash2"
+                elif chosen_draft:
+                    label = "Wizza Muse CUDA · DFlash2 (adaptive 3..15)"
+                else:
+                    label = "Wizza Muse CUDA · Direct"
                 tc_lbl = "INT8 TC" if primary.cc >= 80 else "DP4A"
                 muse_env = {str(k): str(v) for k, v in (cfg.get("env") or {}).items()}
                 muse_env.setdefault("WIZZA_RTX_PROFILE", os.getenv("WIZZA_RTX_PROFILE") or "micro")
+                if len(peers) >= 1:
+                    muse_env.setdefault("WIZZA_MUSE_TP", "2")
+                    muse_env.setdefault("WIZZA_MUSE_GPUS", f"{primary.index},{peers[0]}")
                 kv_pref = os.getenv("WIZZA_MUSE_KV", muse_env.get("WIZZA_MUSE_KV", "auto")).strip().lower()
                 if kv_pref == "auto":
-                    kv_selected = "q8_0" if (primary.vram_total_gib < 20.0 and ctx > 65536) else "f16"
+                    kv_selected = "q8_0" if ((vram_gib < 10.0 and ctx >= 16384) or (vram_gib < 20.0 and ctx > 65536)) else "f16"
                 elif kv_pref in ("q8", "q8_0", "int8"):
                     kv_selected = "q8_0"
                 else:
                     kv_selected = "f16"
                 muse_env["WIZZA_MUSE_KV"] = kv_selected
                 kv_lbl = "Q8_0" if kv_selected == "q8_0" else "FP16"
+                muse_hw = [primary.name, primary.uuid, primary.cc, primary.vram_total_mib,
+                           primary.vram_free_mib // 2048, primary.pcie_gen, primary.pcie_width,
+                           hw.cpu_brand, hw.logical_cores, round(hw.ram_total_gib)]
+                if peers:
+                    by_idx = {g.index: g for g in hw.gpus}
+                    muse_hw.append([[idx, by_idx[idx].uuid, by_idx[idx].cc, by_idx[idx].vram_total_mib] for idx in peers if idx in by_idx])
                 cfg.update(
                     engine_kind="muse_native",
                     exe=MUSE_NATIVE_REL.as_posix(),
                     muse_target=str(model_path),
                     muse_draft=str(chosen_draft) if chosen_draft else None,
+                    muse_race=muse_race,
+                    muse_hardware=muse_hw,
                     muse_runtime="wizza-muse-1",
                     native_muse=True,
                     max_context=ctx,
@@ -1711,9 +1787,9 @@ def _auto_tune_universal_gguf(
                 )
                 changes.append(f"100% Wizza Muse CUDA v2 (profile={muse_env['WIZZA_RTX_PROFILE']}) · {tc_lbl} · CUDA graphs · Elastic Paged {kv_lbl} KV")
                 return cfg, AutoTuneReport(
-                    enabled=True, preset_kind="muse-glimmer", vram_tier=f"{round(primary.vram_total_gib)}GB",
+                    enabled=True, preset_kind="muse-glimmer", vram_tier=f"{round(vram_gib)}GB",
                     ram_tier=f"{int(hw.ram_total_gib)}GB-RAM", arch_tier=primary.arch_label,
-                    primary_gpu_index=primary.index, multi_gpu_indices=[], cuda_source=hw.cuda_source,
+                    primary_gpu_index=primary.index, multi_gpu_indices=list(peers), cuda_source=hw.cuda_source,
                     kv_mode=kv_selected, max_context=ctx, prefill_chunk="64",
                     prefill_ring=f"RTX-{muse_env['WIZZA_RTX_PROFILE'].upper()} Graph",
                     drafter_label=label, gdn_tc_label=tc_lbl, ple_io="none", conv_cache_mib=0,
@@ -3557,7 +3633,7 @@ def _cli_main(argv: list[str] | None = None) -> int:
     import json
 
     root = Path(__file__).resolve().parents[1]
-    ap = argparse.ArgumentParser(description="Wizza Engine v2.5.21 | Smart Auto-Hardware Tuner Diagnostic")
+    ap = argparse.ArgumentParser(description="Wizza Engine v2.5.22 | Smart Auto-Hardware Tuner Diagnostic")
     ap.add_argument("--config", help="Path to a model recipe (default: local Qwen4)")
     ap.add_argument("--json", action="store_true", help="Print structured JSON report")
     ap.add_argument("--summary", action="store_true", help="Print compact 2-line hardware summary for CMD menu")

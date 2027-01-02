@@ -1,0 +1,137 @@
+/* Workspace navigation in Electron. Section spacing replaces the Studio dividers. */
+#workspace #sidebar>nav { border:0; padding:0; margin:7px 0 6px; flex:none }
+#workspace #sidebar>.bottom { border:0; margin-top:2px; padding-top:0; flex:none }
+#workspace #sidebar #device { border:0; box-shadow:none; flex:none }
+#workspace #sidebar #btnNewChat { border:0; box-shadow:none; flex:none }
+#workspace #sidebar .nav-tab { padding-block:7px; margin-block:2px; min-height:34px }
+#sidebar .ws-head,#sidebar .ws-bar,#sidebar .ws-folder,#sidebar .ws-mark {
+  display:flex; align-items:center
+}
+#sidebar .ws-head { flex:none; padding:0 2px 0 11px; gap:1px; margin-top:3px }
+#sidebar .ws-head h2 { font:500 12px/1.4 var(--sans); color:var(--sub); letter-spacing:-.01em; margin:0 auto 0 0 }
+#sidebar :is(.ws-action,.ws-new) {
+  flex:none; justify-content:center; width:27px; height:27px; padding:0; border-radius:7px;
+  color:var(--sub)
+}
+#sidebar :is(.ws-action,.ws-new):is(:hover,:focus-visible,[aria-expanded=true]) {
+  background:var(--hover); color:var(--ink)
+}
+#sidebar #ws-sort { anchor-name:--ws-order-button }
+body:has(#ws-order:popover-open) #sidebar #ws-sort { background:var(--hover); color:var(--ink) }
+#ws-order {
+  position:fixed; position-anchor:--ws-order-button; inset:auto; position-area:bottom span-left;
+  justify-self:end; position-try-fallbacks:flip-block; margin:5px 0; padding:6px;
+  width:178px; color:var(--ink); background:var(--panel); border:1px solid var(--edge);
+  box-shadow:0 8px 30px #0003; border-radius:12px
+}
+#ws-order small { display:block; font-size:11px; color:var(--quiet); padding:4px 9px }
+#ws-order button { font-size:12px; padding:8px 9px; justify-content:space-between; width:100%; border-radius:7px }
+#ws-order button[aria-pressed=false] svg { visibility:hidden }
+#ws-order button[aria-pressed=true] svg { color:var(--accent) }
+#workspace #sidebar .search:not([hidden]) { display:flex!important; flex:none; margin:0 2px 4px; height:32px;
+  border:0; background:var(--hover); padding:0 9px; gap:7px }
+#workspace #sidebar .search input { width:0; flex:1; font-size:12px; color:var(--ink) }
+#workspace #sidebar #sessionList {
+  min-height:88px; margin:0 -6px; padding:0 6px; overflow-x:hidden; scrollbar-width:thin;
+  scrollbar-color:transparent transparent; overscroll-behavior:contain
+}
+#workspace #sidebar #sessionList:hover { scrollbar-color:var(--edge) transparent }
+#sessionList .ws-group { margin:0 0 10px; min-width:0 }
+#sessionList .ws-folder { gap:6px; flex:1; min-width:0; color:var(--ink); padding:6px 5px 6px 10px;
+  font-size:12.5px; font-weight:540; line-height:20px; border-radius:8px; text-align:left }
+.ws-label { overflow:hidden; white-space:nowrap; text-overflow:ellipsis }
+.ws-mark { flex:none; margin-right:2px; color:var(--sub) }
+.ws-count { color:var(--quiet);font-size:11.5px; font-variant-numeric:tabular-nums }
+.ws-group:has(.session-item.active) .ws-mark { color:var(--accent) }
+#sidebar .ws-new { opacity:0 }
+#sidebar .ws-bar:is(:hover,:focus-within) .ws-new { opacity:1 }
+#workspace #sessionList .session-item {
+  display:flex; align-items:center; position:relative; margin:1px 0; padding:0; min-height:32px; gap:4px
+}
+#sessionList .session-title {
+  min-width:0; flex:1; font-size:12.5px; font-weight:430; line-height:20px; color:var(--ink);
+  padding:6px 0 6px 33px; border-radius:8px; text-align:start; background:transparent
+}
+#sessionList .session-item.active .session-title { font-weight:550 }
+#sessionList .session-item time {
+  color:var(--quiet); font-size:10px; line-height:1; text-align:right; width:31px; margin-right:9px;
+  flex:none; font-variant-numeric:tabular-nums
+}
+#sessionList .session-del {
+  position:absolute; right:4px; width:26px; height:26px; padding:0; justify-content:center;
+  pointer-events:none; background:transparent
+}
+#sessionList .session-item:is(:hover,:focus-within) time { visibility:hidden }
+#sessionList .session-item:is(:hover,:focus-within) .session-del { pointer-events:auto }
+#sessionList .session-del svg { width:13px; height:13px }
+#sessionList .ws-more {
+  margin:1px 0 0 24px; padding:5px 9px; color:var(--sub); font:450 11.5px/18px var(--sans)
+}
+#sessionList .ws-more:hover { color:var(--ink) }
+@media (max-height:720px) {
+  #workspace #sidebar .brand { height:47px }
+  #workspace #sidebar .nav-tab { min-height:29px; padding-block:4px }
+  #workspace #sidebar>nav { margin:2px 0 }
+  #workspace #sidebar #device { padding:7px 10px; margin-top:0 }
+  #workspace #sidebar .ws-head { margin-top:0 }
+}
+@media (prefers-reduced-motion:no-preference) {
+  #sidebar .search:not([hidden]),#sessionList .ws-reopened:not([hidden]) { animation:wz-wake 160ms var(--wz-out) }
+  #sidebar .ws-new { transition:opacity 140ms,background-color 140ms }
+}
+
+
+/* Collapsed sidebar: tabs share the native caption with navigation and a drag area. */
+#windowBar .dragSpace { min-width:clamp(64px,9vw,168px) }
+#sessionStrip:not([hidden]) { display:flex;align-items:center;gap:6px;min-width:0;margin-left:4px }
+#sessionStrip, #tabPicker { -webkit-app-region:no-drag }
+#windowBar #tabSearch { anchor-name:--st-find }
+#windowBar #tabSearch, #windowBar #tabNewChat { width:30px;border-radius:8px }
+#windowBar #tabNewChat { gap:5px;color:var(--sub);width:auto;padding:0 9px;white-space:nowrap;font-size:12px }
+#windowBar #tabNewChat svg { color:var(--accent);width:15px }
+#windowBar #tabNewChat:hover { background:var(--hover);color:var(--ink) }
+#sessionTabs { --st-min:135px;position:relative;display:flex;gap:4px;min-width:0;overflow-x:auto;scrollbar-width:none;overscroll-behavior-x:contain }
+.st-tab { display:flex;align-items:center;position:relative;flex:0 1 206px;width:206px;min-width:min(206px,var(--st-slot,var(--st-min)));border-radius:8px;color:var(--sub) }
+.st-tab:hover, .st-tab:focus-within { background:color-mix(in srgb,var(--ink) 4%,transparent) }
+.st-tab.st-active { background:color-mix(in srgb,var(--ink) 8%,var(--shell));color:var(--ink) }
+#windowBar .st-tab .st-open {
+  width:100%;justify-content:flex-start;padding:0 9px;gap:8px;font-size:12px;font-weight:500;
+  letter-spacing:-.015em;border-radius:8px;min-width:0;cursor:pointer;background:transparent;outline-offset:-2px
+}
+#windowBar .st-tab.st-active .st-open { font-weight:620 }
+.st-name { white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:start;min-width:0 }
+.st-mark { display:grid;place-items:center;flex:none;width:17px;height:17px;background:color-mix(in srgb,var(--ink) 10%,transparent);border-radius:5px;font-size:10.5px;font-weight:650 }
+.st-mark svg { width:12px;height:12px }
+.st-active .st-mark, #tabResults [aria-current] .st-mark { color:var(--accent);background:color-mix(in srgb,var(--accent) 13%,transparent) }
+#windowBar .st-tab .st-close {
+  position:absolute;right:5px;width:20px;height:20px;color:var(--sub);opacity:0;pointer-events:none;cursor:pointer;border-radius:5px
+}
+#windowBar .st-tab .st-close[hidden] { display:none }
+#windowBar .st-tab .st-close svg { width:13px;height:13px }
+#windowBar .st-tab:is(:hover,:focus-within) .st-close { opacity:1;pointer-events:auto }
+#windowBar .st-tab:is(:hover,:focus-within) .st-open:has(+ .st-close:not([hidden])) { padding-right:29px }
+#windowBar .st-tab .st-close:hover { background:color-mix(in srgb,var(--ink) 11%,transparent);color:var(--ink) }
+#tabPicker {
+  position:fixed;position-anchor:--st-find;position-area:bottom span-right;justify-self:start;
+  margin:6px 0;padding:6px;inset:auto;background:var(--panel);border:1px solid var(--edge);border-radius:14px;
+  box-shadow:0 12px 40px #0004;width:min(370px,60vw);color:var(--ink)
+}
+#tabPicker .st-search { display:flex;align-items:center;gap:9px;padding:0 10px;color:var(--quiet) }
+#tabPicker input { height:38px;flex:1;font-size:13px;color:var(--ink);outline:none;background:none;padding:0;border:0 }
+#tabResults { max-height:min(335px,55vh);overflow:auto }
+#tabResults button { width:100%;text-align:left;gap:9px;font-size:12px;height:35px;padding:0 10px;outline-offset:-2px }
+#tabResults button[aria-current] { background:var(--hover) }
+#tabResults button:hover { background:color-mix(in srgb,var(--ink) 10%,transparent) }
+#tabResults small { margin-left:auto;color:var(--quiet);font-size:11px;white-space:nowrap;max-width:37%;overflow:hidden;text-overflow:ellipsis;flex-shrink:0 }
+#tabResults p { font-size:12px;text-align:center;color:var(--quiet);padding:12px }
+@media (max-width:1000px) {
+  #windowBar #tabNewChat span { display:none }
+  #windowBar #tabNewChat { width:30px;padding:0 }
+  #sessionTabs { --st-min:112px }
+}
+@media (prefers-reduced-motion:no-preference) {
+  #sessionStrip:not([hidden]) { animation:st-enter 210ms ease-out }
+  .st-tab { transition:background-color 145ms,color 145ms }
+  #windowBar #tabNewChat:hover svg { rotate:90deg }
+  @keyframes st-enter { from { opacity:0;translate:-8px 0 } }
+}

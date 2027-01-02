@@ -1,3 +1,27 @@
+/* Dropdowns have a solid surface. Never animate their geometry or shadow:
+   menu placement is measured on the first frame, including rapid reopens. */
+:root [popover]:popover-open {
+  box-shadow:none!important;filter:none;backdrop-filter:none;
+  transition:none;animation:none!important;scale:none;translate:none
+}
+:root [popover]::backdrop { background:transparent;backdrop-filter:none }
+:root [popover] :focus-visible { outline:1px solid var(--quiet);outline-offset:-2px;box-shadow:none }
+/* The checked picker row already has a visible fill. Keep a separate
+   focus cue when navigating away from the selection with the keyboard. */
+:root[data-wz-pointer] [popover] .pick-row[aria-selected=true]:focus-visible { outline:none }
+:root #db-model::picker(select) { box-shadow:none;transition:none;animation:none }
+:root #wz-tip, .db-tip {
+  color:var(--ink);background:color-mix(in srgb,var(--panel) 93%,var(--ink));
+  border:0;outline:0;border-radius:11px;pointer-events:none;box-shadow:none
+}
+:root #wz-tip {
+  position:fixed;inset:auto;margin:0;padding:7px 11px;max-width:min(360px,calc(100vw - 16px));
+  max-height:calc(100vh - 16px);font-size:12px;font-weight:500;line-height:1.5;
+  overflow-wrap:anywhere;white-space:pre-line;overflow:hidden;user-select:none
+}
+:root:not(.dark) :is(#wz-tip,.db-tip) { background:#272729;color:#fff }
+:root:not(.dark) .db-tip span { color:#e5e5e7 }
+
 /* Desktop only. Keep the canvas, model stream and live charts on their own clocks. */
 @media (prefers-reduced-motion: no-preference) {
   :root {
@@ -47,18 +71,11 @@
     animation:wz-rise 290ms var(--wz-out)
   }
   .view-pane.active>.page>:is(h1,h2,h3), .lib-top, .pref-main h2 { animation:wz-wake 240ms var(--wz-out) }
-  /* The preview iframe owns its hit-testing coordinates. Keep every ancestor stationary. */
-  #wz-panel.expanded .wz-toolbar, #wz-stage>pre { animation:wz-appear 210ms ease-out }
-  #wz-phone[aria-pressed=true] svg { animation:wz-pop 235ms var(--wz-spring) }
 
   /* Keep control hit areas stable. Animate the glyph for directional actions. */
   body button, #workspace #contextChoices button, #workspace .session-item,
   #workspace .composer .controls :is(#btnSend,#btnStopGen) { transition:var(--wz-control) }
-  body button:enabled:active { scale:.96; transition-duration:65ms }
-  #workspace button:is(.nav-tab,.lib-family,.starter-card,.lib-publisher):enabled:active { scale:.985 }
-  :is(#btnNewChat,.starter-card,#deskPower,.lib-family,[data-look],.pref-action,.lib-install):enabled:hover {
-    translate:0 -2px
-  }
+  body button:enabled:active { transition-duration:65ms }
   :is(#windowBar,.nav-tab,#btnNewChat,.starter-card,#quickToggle,#btnSend,#theme,#pref-back,#pref-library,
       #wz-footer,.msg-actions,.wz-toolbar,.pref-rail) svg {
     transition:translate 230ms var(--wz-spring),rotate 290ms var(--wz-glide),scale 200ms var(--wz-spring)
@@ -73,33 +90,52 @@
   #sidebar .session-del { transition:opacity 140ms, scale 180ms var(--wz-spring), color 140ms }
   #sidebar .session-item:not(:hover,:focus-within) .session-del { scale:.8 }
   #messageList .assistant:not(:has(.streaming)) .msg-actions { animation:wz-wake 220ms var(--wz-out) }
-  #wz-panel:not([hidden]) .wz-toolbar { animation:wz-reveal 230ms var(--wz-out) }
-  #wz-preview-header:not([hidden]) { animation:wz-appear 185ms ease-out }
   #btnSend:enabled:hover svg { translate:0 -2px }
   #view-preferences input[type=checkbox] { transition:background-color 155ms }
   #view-preferences input[type=checkbox]::before { transition:left 210ms var(--wz-spring) }
-  #workspace .wz-selecting {
-    position:relative; isolation:isolate; background-color:transparent!important; transition-property:color
+  /* Use the button's own fill throughout hover, selection and rapid clicks.
+     Changing the hit rectangle or swapping in a moving pseudo-element flickers. */
+  #workspace :is(.nav-tab,.lib-family,.lib-switch button,.lib-sources button,.pref-rail button,
+    .pref-choice button,[data-look],#contextChoices button,#db-ranges button),#windowBar .st-tab {
+    transition:background-color 135ms ease-out,color 130ms ease-out,border-color 140ms ease-out
   }
-  #workspace .wz-selecting::before {
-    content:""; position:absolute; inset:0; border-radius:inherit;
-    background:var(--hover); pointer-events:none; z-index:-1; transform-origin:top left
+  /* Let the same grid boundary carry both panes. The preview retains its
+     final dimensions from the first frame, including the iframe viewport. */
+  #workspace main:has(#wz-panel:not([hidden])) {
+    --wz-open:260ms cubic-bezier(.32,.06,.22,1);
+    overflow:clip;
+    transition:grid-template-columns var(--wz-open)
   }
+  @container desk (width > 810px) {
+    :is(#wz-panel,#wz-preview-header):not([hidden],.expanded) {
+      width:min(45cqw,810px);justify-self:start
+    }
+  }
+  @container desk (width <= 810px) {
+    /* Full-width preview overlays the chat, keeping the underlying layout still. */
+    #workspace main:has(#wz-panel:not([hidden])) > :is(#view-chat,header) {
+      grid-column:1/-1;visibility:visible
+    }
+    :is(#wz-panel,#wz-preview-header):not([hidden]) {
+      translate:0 0;transition:translate var(--wz-open)
+    }
+    @starting-style {
+      :is(#wz-panel,#wz-preview-header):not([hidden]) { translate:100% 0 }
+    }
+  }
+  #wz-phone svg { transition:rotate 320ms var(--wz-glide) }
+  #wz-phone[aria-pressed=true] svg { rotate:-12deg }
+  #wz-preview svg { transition:rotate 210ms var(--wz-glide),scale 200ms var(--wz-out) }
+  #wz-preview:hover svg { scale:1.08 }
+  #wz-preview[aria-expanded=true] svg { scale:1.08 }
 
-  /* Popovers are measured and focused synchronously, even on a rapid reopen.
-     Never keep their previous top-layer entry alive during dismissal. */
-  [popover]:popover-open, dialog[open] {
+  dialog[open] {
     opacity:1; scale:1; translate:0;
     transition:opacity 150ms ease-out, scale 215ms var(--wz-out), translate 210ms var(--wz-out)
   }
-  [popover]:popover-open { transform-origin:top center }
-  :is(#themeMenu,#reasonMenu,#wz-menu,#wz-tool-menu):popover-open {
-    --wz-offset:6px; transform-origin:bottom center
-  }
-  dialog[open] { --wz-offset:12px }
-  #effortMenu:popover-open, #filePreview[open] { animation:none }
+  #filePreview[open] { animation:none }
   @starting-style {
-    [popover]:popover-open, dialog[open] { opacity:0; scale:.965; translate:0 var(--wz-offset,-6px) }
+    dialog[open] { opacity:0; scale:.965; translate:0 12px }
   }
   dialog[open]::backdrop { animation:wz-appear 180ms ease-out }
   .toast, #desktopNotice:not([hidden]), #wz-todo:not([hidden]) { animation:wz-rise 240ms var(--wz-out) }

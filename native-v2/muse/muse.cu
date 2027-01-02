@@ -24,10 +24,24 @@
 #include <unordered_map>
 #include <vector>
 #include "../runtime/src/hardware/device_probe.cuh"
+#include "muse_tp2.cuh"
 
 namespace muse {
 using namespace std;
 using byte_t = unsigned char;
+#ifdef _WIN32
+// Static /MT CRT caches _environ at DLL load; read live Win32 env so Python os.environ updates apply.
+[[maybe_unused]] static inline const char *wizza_getenv(const char *name) {
+    static thread_local char bufs[8][512];
+    static thread_local unsigned idx = 0;
+    char *b = bufs[(idx++) & 7u];
+    DWORD n = GetEnvironmentVariableA(name, b, 512);
+    if (n == 0 && GetLastError() == ERROR_ENVVAR_NOT_FOUND) return nullptr;
+    if (n >= 512) return nullptr;
+    return b;
+}
+#define getenv wizza_getenv
+#endif
 
 // Compile-time buffer strides (exact fit for Muse Glimmer 1.5 30B:
 //   n_embd=6656, n_ff=19968, fc_in=5*6656=33280, q_dim=4096, vocab=202048).
@@ -78,10 +92,13 @@ struct W {
 
 #include "muse_formats.cuh"
 #include "muse_quant.cuh"
+#include "muse_prefill_tc.cuh"
+#include "muse_prefill_fp8.cuh"
 #include "muse_attn.cuh"
 #include "muse_draft.cuh"
 #include "muse_tiles.cuh"
 #include "muse_tc_attn.cuh"
+#include "muse_fp4_sm120.cuh"
 
 // ============================================================================
 // Fused Logit Scale + Softcap + Row Argmax / Maxval (Target LM Head)
@@ -385,10 +402,14 @@ struct Engine {
         int draft_pos = 0;
         vector<half> swa_kv;
         vector<half> draft_kv;
+        vector<int> ngram_hist;
     };
     PrefixSnap snaps[MAX_SNAPS]{};
     bool sleep_wait = true;
     bool initialized = false;
+    int tp_rank = 0;
+    int tp_world = 1;
+    muse_tp::MuseTp2Config tp2;
     int resident_layers = 0;
     int spilled_layers = 0;
     int has_tc = 0;
@@ -457,7 +478,17 @@ struct Engine {
     byte_t *h_embd_stage = nullptr;    // pinned host staging for token_embd rows
     byte_t *d_embd_stage = nullptr;    // GPU copy of token_embd rows
     int *d_pos = nullptr;
+    TreeState *d_tree = nullptr;
     int *d_anchor = nullptr;
+    half **d_k_swa_all = nullptr;
+    half **d_v_swa_all = nullptr;
+    half ***d_k_pages_all = nullptr;
+    half ***d_v_pages_all = nullptr;
+    int8_t ***d_k_q8_all = nullptr;
+    int8_t ***d_v_q8_all = nullptr;
+    half ***d_k_sc_all = nullptr;
+    half ***d_v_sc_all = nullptr;
+    int *d_swa_pat = nullptr;
     float *h_buf = nullptr;            // [MAX_BATCH, P]
     float *norm_buf = nullptr;         // [MAX_BATCH, P]
     Act *act_q = nullptr;              // [MAX_BATCH, Q_STRIDE]
@@ -501,7 +532,10 @@ struct Engine {
 
     // Pinned host return & input scalar buffers (zero race with cudaMemcpyAsync!)
     int *h_pos = nullptr;
+    TreeState *h_tree = nullptr;
+    TreeState *h_commit_tree = nullptr;
     int *h_commit_pos = nullptr;
+    int h_commit_slot = 0;
     int *h_anchor = nullptr;
     int *h_best = nullptr;             // [MAX_VERIFY]
     int *h_cand_ids = nullptr;         // [MAX_DRAFT * 16]
@@ -509,13 +543,133 @@ struct Engine {
     float *h_u_rand = nullptr;         // [MAX_DRAFT]
     int *h_proposed = nullptr;         // [MAX_DRAFT]
     float *h_q_probs = nullptr;        // [MAX_DRAFT * 16]
+    int *h_sf_counts = nullptr;        // [MAX_VERIFY]
+    float *h_sf_sums = nullptr;        // [MAX_VERIFY]
+    int *h_sf_ids = nullptr;           // [MAX_VERIFY * SF_CAP]
+    float *h_sf_vals = nullptr;        // [MAX_VERIFY * SF_CAP]
+    vector<float> h_logits_fallback;
+
+    // Fast O(1) Prompt + Output N-gram Suffix Index (0 VRAM, ~128 KB CPU RAM!)
+    static constexpr int NG_HT_SIZE = 16384;
+    static constexpr int NG_HT_MASK = NG_HT_SIZE - 1;
+    bool ngram_enabled = true;
+    int last_ngram_len = 0;
+    int last_batch_toks[MAX_BATCH] = {};
+    vector<int> ngram_hist;
+    vector<int> ngram_ht3;
+    vector<int> ngram_ht4;
+
+    static inline uint32_t ng_hash3(int a, int b, int c) {
+        uint32_t h = uint32_t(a) * 2654435761u ^ uint32_t(b) * 2246822519u ^ uint32_t(c) * 3266489917u;
+        h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15;
+        return h;
+    }
+    static inline uint32_t ng_hash4(int a, int b, int c, int d) {
+        uint32_t h = uint32_t(a) * 2654435761u ^ uint32_t(b) * 2246822519u ^
+                     uint32_t(c) * 3266489917u ^ uint32_t(d) * 668265263u;
+        h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15;
+        return h;
+    }
+    void ngram_clear() {
+        ngram_hist.clear();
+        if (ngram_ht3.size() != NG_HT_SIZE) ngram_ht3.assign(NG_HT_SIZE, -1);
+        else std::fill(ngram_ht3.begin(), ngram_ht3.end(), -1);
+        if (ngram_ht4.size() != NG_HT_SIZE) ngram_ht4.assign(NG_HT_SIZE, -1);
+        else std::fill(ngram_ht4.begin(), ngram_ht4.end(), -1);
+        last_ngram_len = 0;
+    }
+    void ngram_index_at(int i) {
+        if (i >= 2) {
+            uint32_t h3 = ng_hash3(ngram_hist[i - 2], ngram_hist[i - 1], ngram_hist[i]);
+            ngram_ht3[h3 & NG_HT_MASK] = i;
+        }
+        if (i >= 3) {
+            uint32_t h4 = ng_hash4(ngram_hist[i - 3], ngram_hist[i - 2], ngram_hist[i - 1], ngram_hist[i]);
+            ngram_ht4[h4 & NG_HT_MASK] = i;
+        }
+    }
+    void ngram_push_one(int tok) {
+        if (ngram_ht3.size() != NG_HT_SIZE) ngram_clear();
+        int i = int(ngram_hist.size());
+        ngram_hist.push_back(tok);
+        ngram_index_at(i);
+    }
+    void ngram_rebuild() {
+        if (ngram_ht3.size() != NG_HT_SIZE) ngram_ht3.assign(NG_HT_SIZE, -1);
+        else std::fill(ngram_ht3.begin(), ngram_ht3.end(), -1);
+        if (ngram_ht4.size() != NG_HT_SIZE) ngram_ht4.assign(NG_HT_SIZE, -1);
+        else std::fill(ngram_ht4.begin(), ngram_ht4.end(), -1);
+        for (int i = 2; i < int(ngram_hist.size()); ++i) ngram_index_at(i);
+    }
+    int ngram_lookup(int anchor_tok, int *out_chain, int max_len, int &out_order) const {
+        out_order = 0;
+        if (!ngram_enabled || max_len <= 0 || ngram_ht3.size() != NG_HT_SIZE) return 0;
+        int n = int(ngram_hist.size());
+        if (n < 3) return 0;
+        // 1) Try 4-gram match ending at anchor_tok: (hist[n-3], hist[n-2], hist[n-1], anchor_tok)
+        if (n >= 3) {
+            int t0 = ngram_hist[n - 3], t1 = ngram_hist[n - 2], t2 = ngram_hist[n - 1], t3 = anchor_tok;
+            int p = ngram_ht4[ng_hash4(t0, t1, t2, t3) & NG_HT_MASK];
+            if (p >= 3 && p < n - 1 &&
+                ngram_hist[p - 3] == t0 && ngram_hist[p - 2] == t1 &&
+                ngram_hist[p - 1] == t2 && ngram_hist[p] == t3) {
+                int len = min(max_len, n - (p + 1));
+                for (int k = 0; k < len; ++k) out_chain[k] = ngram_hist[p + 1 + k];
+                out_order = 4;
+                return len;
+            }
+        }
+        // 2) Fallback to 3-gram match: (hist[n-2], hist[n-1], anchor_tok)
+        {
+            int t0 = ngram_hist[n - 2], t1 = ngram_hist[n - 1], t2 = anchor_tok;
+            int p = ngram_ht3[ng_hash3(t0, t1, t2) & NG_HT_MASK];
+            if (p >= 2 && p < n - 1 &&
+                ngram_hist[p - 2] == t0 && ngram_hist[p - 1] == t1 && ngram_hist[p] == t2) {
+                int len = min(max_len, n - (p + 1));
+                for (int k = 0; k < len; ++k) out_chain[k] = ngram_hist[p + 1 + k];
+                out_order = 3;
+                return len;
+            }
+        }
+        return 0;
+    }
+
+    static inline uint64_t sm64_next(uint64_t &s) {
+        uint64_t z = (s += 0x9e3779b97f4a7c15ULL);
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+        return z ^ (z >> 31);
+    }
+    static inline double rng_u01(uint64_t &s) {
+        return double(sm64_next(s) >> 11) * (1.0 / 9007199254740992.0);
+    }
 
     // Hot decode/verify (1, 4, 8, 16) + draft propose (4, 8, 16) + M=64 prefill (no-commit, commit)!
     bool gate_mma[MAX_BATCH+1]={};
     bool tc_prefill=false;
+    bool use_fa2=true;
+    int has_sm80=0;
+    int has_fp8=0;
+    int pf_fp8_mode=2; // 2=FP8 F16-acc (284T, 88 regs, fastest & 0.06371 rel_l2!), 1=FP8 F32-acc, 0=INT8 TC
     int attn_tile[2]={8,8};
     bool fused_head[MAX_VERIFY+1]={};
-    void emit_head(int rows,bool fused){
+    bool d_sel_in_vram = false;
+    void emit_head(int rows,bool fused,bool write_logits=true){
+        if(!write_logits && output_w.striped && output_w.type==13 && output_w.m==cfg.n_vocab &&
+           output_w.m/32<=P && output_w.m%32==0){
+            int tiles=output_w.m/32;
+            MuseHead h{cfg.logit_scale,cfg.softcap,gate_buf,reinterpret_cast<int*>(up_buf)};
+            switch(rows){
+                case 1:muse_head_q5<1,false><<<tiles,32,0,stream>>>(output_w,act_q,nullptr,h);break;
+                case 4:muse_head_q5<4,false><<<tiles,32,0,stream>>>(output_w,act_q,nullptr,h);break;
+                case 8:muse_head_q5<8,false><<<tiles,32,0,stream>>>(output_w,act_q,nullptr,h);break;
+                case 16:muse_head_q5<16,false><<<tiles,32,0,stream>>>(output_w,act_q,nullptr,h);break;
+                default:goto fallback_head;
+            }
+            reduce_row_max<<<rows,256,0,stream>>>(h.maxima,h.indices,row_max,row_best,tiles);
+            return;
+        }
+    fallback_head:
         if(!fused){
             dispatch_mm(output_w, norm_buf, act_q, logits_buf, cfg.n_vocab, rows, 0, stream);
             logit_scale_softcap_max<<<dim3(256, rows), 256, 0, stream>>>(
@@ -527,15 +681,16 @@ struct Engine {
         int tiles=output_w.m/32;
         MuseHead h{cfg.logit_scale,cfg.softcap,gate_buf,reinterpret_cast<int*>(up_buf)};
         switch(rows){
-            case 4:muse_head_q5<4><<<tiles,32,0,stream>>>(output_w,act_q,logits_buf,h);break;
-            case 8:muse_head_q5<8><<<tiles,32,0,stream>>>(output_w,act_q,logits_buf,h);break;
-            case 16:muse_head_q5<16><<<tiles,32,0,stream>>>(output_w,act_q,logits_buf,h);break;
+            case 1:muse_head_q5<1,true><<<tiles,32,0,stream>>>(output_w,act_q,logits_buf,h);break;
+            case 4:muse_head_q5<4,true><<<tiles,32,0,stream>>>(output_w,act_q,logits_buf,h);break;
+            case 8:muse_head_q5<8,true><<<tiles,32,0,stream>>>(output_w,act_q,logits_buf,h);break;
+            case 16:muse_head_q5<16,true><<<tiles,32,0,stream>>>(output_w,act_q,logits_buf,h);break;
             default:throw runtime_error("Muse head width");
         }
         reduce_row_max<<<rows,256,0,stream>>>(h.maxima,h.indices,row_max,row_best,tiles);
     }
     void tune_head(){
-        if(!has_tc || !output_w.striped || output_w.type!=13 || output_w.m!=cfg.n_vocab ||
+        if(!output_w.striped || output_w.type!=13 || output_w.m!=cfg.n_vocab ||
            output_w.m/32>P || output_w.m/32<2048 || output_w.m%32) return;
         vector<Act> x(size_t(output_w.n/32)*ACT_T_STRIDE);
         unsigned u=707;
@@ -549,10 +704,11 @@ struct Engine {
             ~Events(){if(a)cudaEventDestroy(a);if(b)cudaEventDestroy(b);}
         } tm;
         CU(cudaEventCreate(&tm.a));CU(cudaEventCreate(&tm.b));
-        for(int rows:{4,8,16}){
+        for(int rows:{1,4,8,16}){
+            if(rows>1 && !has_tc) continue;
             auto bench=[&](bool fast){
                 CU(cudaEventRecord(tm.a,stream));
-                emit_head(rows,fast);
+                emit_head(rows,fast,true);
                 CU(cudaEventRecord(tm.b,stream));CU(cudaEventSynchronize(tm.b));
                 float ms=0;CU(cudaEventElapsedTime(&ms,tm.a,tm.b));return ms;
             };
@@ -566,13 +722,15 @@ struct Engine {
             };
             bench(false);auto ref=read();
             bench(true);if(read()!=ref)continue;
-            float base[5],fast[5];
-            for(int j=0;j<5;j++){
+            // Stabilized 3 warmup + 9 interleaved median iterations
+            for(int w=0;w<3;w++){bench(false);bench(true);}
+            float base[9],fast[9];
+            for(int j=0;j<9;j++){
                 if(j&1){base[j]=bench(false);fast[j]=bench(true);}
                 else{fast[j]=bench(true);base[j]=bench(false);}
             }
-            sort(base,base+5);sort(fast,fast+5);
-            fused_head[rows]=fast[2]<base[2]*.98f;
+            sort(base,base+9);sort(fast,fast+9);
+            fused_head[rows]=fast[4]<base[4]*.98f;
         }
     }
     void tune_attention(){
@@ -608,15 +766,15 @@ struct Engine {
             float best=1e9f;
             vector<float> ref(rows*4096),test(ref.size());
             for(int qt:{8,4,2,1}){
-                bench(qt);
-                float v[3];
-                for(int j=0;j<3;j++)v[j]=bench(qt);
-                sort(v,v+3);
+                for(int w=0;w<3;w++)bench(qt);
+                float v[9];
+                for(int j=0;j<9;j++)v[j]=bench(qt);
+                sort(v,v+9);
                 CU(cudaMemcpy2D(test.data(),4096*sizeof(float),norm_buf,P*sizeof(float),
                                 4096*sizeof(float),rows,cudaMemcpyDeviceToHost));
                 if(qt==8)ref=test;
                 if(memcmp(test.data(),ref.data(),test.size()*sizeof(float)))continue;
-                if(v[1]<best*0.97f){attn_tile[rows==64]=qt;best=v[1];}
+                if(v[4]<best*0.97f){attn_tile[rows==64]=qt;best=v[4];}
             }
         }
         CU(cudaMemsetAsync(d_pos,0,2*sizeof(int),stream));
@@ -645,7 +803,7 @@ struct Engine {
                 ~Timers(){if(start)cudaEventDestroy(start);if(stop)cudaEventDestroy(stop);}
             } tm;
             CU(cudaEventCreate(&tm.start)); CU(cudaEventCreate(&tm.stop));
-            for(int m:{4,8,16,32,64,128}){
+            for(int m:{4,8,16}){
                 if (m>batch_rows) break;
                 auto bench=[&](bool fast){
                     CU(cudaEventRecord(tm.start,stream));
@@ -690,11 +848,14 @@ struct Engine {
         }
     }
     GraphSlot g_target_logits[MAX_VERIFY + 1];
+    GraphSlot g_target_greedy[MAX_VERIFY + 1];
     GraphSlot g_propose[MAX_VERIFY + 1];
     GraphSlot g_prefill[4], g_tree[2];
+    GraphSlot g_tree_v2[MAX_VERIFY + 1];
+    GraphSlot g_tree_v2_greedy[MAX_VERIFY + 1];
     GraphSlot g_short[MAX_VERIFY+1], g_commit[MAX_VERIFY+1];
     int *draft_tiles = nullptr;
-    bool shortlist = false, tree_arm = false, defer_best = false, tree_pending = false;
+    bool shortlist = false, tree_arm = false, tree_v2_arm = false, defer_best = false, tree_pending = false, tree_v2_pending = false;
     int tree_pick = -1, tree_rows = 0;
     static constexpr int short_rows = 65536;
     // Only speculative logits use the compact head. Target always uses the complete table.
@@ -754,6 +915,9 @@ struct Engine {
     ~Engine() {
         for (int i = 0; i <= MAX_VERIFY; ++i) {
             g_target_logits[i].clear();
+            g_target_greedy[i].clear();
+            g_tree_v2[i].clear();
+            g_tree_v2_greedy[i].clear();
             g_propose[i].clear();
             g_short[i].clear();
             g_commit[i].clear();
@@ -837,6 +1001,7 @@ struct Engine {
     Arena arena_swa_kv;
     Arena arena_draft_w;
     Arena arena_target_w;
+    Arena arena_sel_w;
 
     // Upload a 1D/3D F32 tensor into an Arena (zero individual cudaMalloc fragmentation!)
     const float *upload_f32_arena(Arena &ar, const RawTensor &rt) {
@@ -887,6 +1052,35 @@ struct Engine {
         return w;
     }
 
+    // Weight-sharded arena uploader for real TP=2 (col_shard splits output rows m/2; row_shard splits input cols n/2!)
+    W upload_weight_sharded(Arena &ar, const RawTensor &rt, bool col_shard, int rank, int world,
+                            bool allow_stripe, byte_t *scratch, size_t scratch_bytes) {
+        if (world <= 1) return upload_weight_arena(ar, rt, allow_stripe, scratch, scratch_bytes);
+        size_t row_bytes = rt.bytes / size_t(rt.m);
+        if (col_shard) {
+            if ((rt.m % world) != 0) throw runtime_error("TP col_shard m not divisible: " + rt.name);
+            int m_loc = rt.m / world;
+            RawTensor sub{rt.name, rt.type, rt.n, m_loc,
+                          rt.src + size_t(rank) * size_t(m_loc) * row_bytes,
+                          size_t(m_loc) * row_bytes};
+            return upload_weight_arena(ar, sub, allow_stripe, scratch, scratch_bytes);
+        } else {
+            int bw = block_width_of(rt.type);
+            if ((rt.n % (world * bw)) != 0 || (row_bytes % world) != 0)
+                throw runtime_error("TP row_shard n not divisible: " + rt.name);
+            int n_loc = rt.n / world;
+            size_t rb_loc = row_bytes / size_t(world);
+            vector<byte_t> tmp(size_t(rt.m) * rb_loc);
+            for (int r = 0; r < rt.m; ++r) {
+                memcpy(tmp.data() + size_t(r) * rb_loc,
+                       rt.src + size_t(r) * row_bytes + size_t(rank) * rb_loc,
+                       rb_loc);
+            }
+            RawTensor sub{rt.name, rt.type, n_loc, rt.m, tmp.data(), tmp.size()};
+            return upload_weight_arena(ar, sub, allow_stripe, scratch, scratch_bytes);
+        }
+    }
+
     // Legacy standalone uploader (used only by unit-test probes)
     W upload_weight(const RawTensor &rt, bool allow_stripe, byte_t *scratch, size_t scratch_bytes) {
         W w;
@@ -934,10 +1128,23 @@ struct Engine {
     void init(int context_len) {
         ctx = context_len;
 
-        int dev = 0, cc_maj = 7;
+        int dev = 0, cc_maj = 7, cc_min = 0;
         CU(cudaGetDevice(&dev));
         CU(cudaDeviceGetAttribute(&cc_maj, cudaDevAttrComputeCapabilityMajor, dev));
-        has_tc = (cc_maj >= 8) ? 1 : 0;
+        CU(cudaDeviceGetAttribute(&cc_min, cudaDevAttrComputeCapabilityMinor, dev));
+        has_sm80 = (cc_maj >= 8) ? 1 : 0;
+        has_fp8 = (cc_maj > 8 || (cc_maj == 8 && cc_min >= 9)) ? 1 : 0;
+        has_tc = (cc_maj >= 8 || (cc_maj == 7 && cc_min >= 5)) ? 1 : 0;
+        if (const char *ev_fa = getenv("WIZZA_MUSE_FA2")) {
+            use_fa2 = (strcmp(ev_fa, "0") != 0);
+        }
+        if (const char *ev_fp8 = getenv("WIZZA_MUSE_PF_FP8")) {
+            pf_fp8_mode = max(0, min(2, atoi(ev_fp8)));
+        }
+        if (const char *ev_ng = getenv("WIZZA_MUSE_NGRAM")) {
+            ngram_enabled = (strcmp(ev_ng, "0") != 0);
+        }
+        ngram_clear();
         // Keep the smaller arena for constrained devices and large GGUFs.
         size_t available=0, total=0, model_bytes=0;
         wizza::hw::query_physical_free_vram(dev,&available,&total);
@@ -1021,9 +1228,17 @@ struct Engine {
         // 3. Allocate fixed activation & output buffers in ONE single scratch arena!
         h_embd_stage = halloc<byte_t>(size_t(batch_rows) * tok_embd_cpu.bytes);
         h_pos = halloc<int>(2);
-        h_commit_pos = halloc<int>(1);
+        h_tree = halloc<TreeState>(1);
+        memset(h_tree, 0, sizeof(TreeState));
+        h_commit_tree = halloc<TreeState>(4);
+        memset(h_commit_tree, 0, 4 * sizeof(TreeState));
+        h_commit_pos = halloc<int>(4);
         h_anchor = halloc<int>(1);
         h_best = halloc<int>(MAX_VERIFY);
+        h_sf_counts = halloc<int>(MAX_VERIFY);
+        h_sf_sums = halloc<float>(MAX_VERIFY);
+        h_sf_ids = halloc<int>(MAX_VERIFY * SF_CAP);
+        h_sf_vals = halloc<float>(MAX_VERIFY * SF_CAP);
 
         auto a256 = [](size_t x) { return (x + 255) & ~size_t(255); };
         const int A_ROWS = batch_rows + PAD_ROWS;
@@ -1033,7 +1248,8 @@ struct Engine {
         size_t split_out_cnt = max(split_elems * cfg.head_dim, size_t(MAX_VERIFY + PAD_ROWS) * P);
         size_t scr_sz = 0;
         scr_sz += a256(size_t(batch_rows) * tok_embd_cpu.bytes);
-        scr_sz += a256(sizeof(int)) * 2;
+        scr_sz += a256(sizeof(TreeState)) + a256(sizeof(int));
+        scr_sz += a256(size_t(MAX_LAYERS) * sizeof(void *)) * 8 + a256(size_t(MAX_LAYERS) * sizeof(int));
         scr_sz += a256(size_t(batch_rows) * P * sizeof(float)) * 7; // h, q, k, v, gate, up, o
         scr_sz += a256(size_t(A_ROWS) * P * sizeof(float));        // norm_buf
         scr_sz += a256(size_t(Q_STRIDE) * ACT_T_STRIDE * sizeof(Act));
@@ -1066,8 +1282,18 @@ struct Engine {
         arena_scratch.init(*this, scr_sz + 4096);
 
         d_embd_stage = arena_scratch.alloc<byte_t>(size_t(batch_rows) * tok_embd_cpu.bytes);
-        d_pos = arena_scratch.alloc<int>(2, 0, stream);
+        d_tree = arena_scratch.alloc<TreeState>(1, 0, stream);
+        d_pos = &d_tree->pos; // offset 0=pos, offset 4=mode!
         d_anchor = arena_scratch.alloc<int>(1, 0, stream);
+        d_k_swa_all = arena_scratch.alloc<half *>(MAX_LAYERS, 0, stream);
+        d_v_swa_all = arena_scratch.alloc<half *>(MAX_LAYERS, 0, stream);
+        d_k_pages_all = arena_scratch.alloc<half **>(MAX_LAYERS, 0, stream);
+        d_v_pages_all = arena_scratch.alloc<half **>(MAX_LAYERS, 0, stream);
+        d_k_q8_all = arena_scratch.alloc<int8_t **>(MAX_LAYERS, 0, stream);
+        d_v_q8_all = arena_scratch.alloc<int8_t **>(MAX_LAYERS, 0, stream);
+        d_k_sc_all = arena_scratch.alloc<half **>(MAX_LAYERS, 0, stream);
+        d_v_sc_all = arena_scratch.alloc<half **>(MAX_LAYERS, 0, stream);
+        d_swa_pat = arena_scratch.alloc<int>(MAX_LAYERS, 0, stream);
         h_buf = arena_scratch.alloc<float>(size_t(batch_rows) * P);
         norm_buf = arena_scratch.alloc<float>(size_t(A_ROWS) * P);
         act_q = arena_scratch.alloc<Act>(size_t(Q_STRIDE) * ACT_T_STRIDE, 0, stream);
@@ -1122,6 +1348,17 @@ struct Engine {
         // Start with 1 initial 4K page (52 MiB, allocated in 1 single slab!) -> grows on-demand to 64K/256K!
         global_pages_alloc = 0;
         ensure_global_pages(KV_PAGE_TOK);
+        // Upload per-layer KV pointer tables once for single-launch compact_tree_path_kv!
+        CU(cudaMemcpyAsync(d_k_swa_all, k_cache, MAX_LAYERS * sizeof(half *), cudaMemcpyHostToDevice, stream));
+        CU(cudaMemcpyAsync(d_v_swa_all, v_cache, MAX_LAYERS * sizeof(half *), cudaMemcpyHostToDevice, stream));
+        CU(cudaMemcpyAsync(d_k_pages_all, k_pages_dev, MAX_LAYERS * sizeof(half **), cudaMemcpyHostToDevice, stream));
+        CU(cudaMemcpyAsync(d_v_pages_all, v_pages_dev, MAX_LAYERS * sizeof(half **), cudaMemcpyHostToDevice, stream));
+        CU(cudaMemcpyAsync(d_k_q8_all, k_q8_pages_dev, MAX_LAYERS * sizeof(int8_t **), cudaMemcpyHostToDevice, stream));
+        CU(cudaMemcpyAsync(d_v_q8_all, v_q8_pages_dev, MAX_LAYERS * sizeof(int8_t **), cudaMemcpyHostToDevice, stream));
+        CU(cudaMemcpyAsync(d_k_sc_all, k_sc_pages_dev, MAX_LAYERS * sizeof(half **), cudaMemcpyHostToDevice, stream));
+        CU(cudaMemcpyAsync(d_v_sc_all, v_sc_pages_dev, MAX_LAYERS * sizeof(half **), cudaMemcpyHostToDevice, stream));
+        CU(cudaMemcpyAsync(d_swa_pat, cfg.swa_pattern, MAX_LAYERS * sizeof(int), cudaMemcpyHostToDevice, stream));
+        CU(cudaStreamSynchronize(stream));
 
         // 5. Upload DFlash2 draft weights in ONE single Draft Weight Arena (+ zero-copy selector tables!)
         if (cfg.has_draft) {
@@ -1171,9 +1408,7 @@ struct Engine {
             d_output_norm = upload_f32_arena(arena_draft_w, need("d.output_norm.weight"));
             d_fc = upload_weight_arena(arena_draft_w, need("d.fc.weight"), true, stripe_scratch, SCRATCH_BYTES);
             d_sel_hidden = upload_weight_arena(arena_draft_w, need("d.selector_hidden.weight"), true, stripe_scratch, SCRATCH_BYTES);
-            // Zero-copy pinned host RAM for sparse 202048x256 selector tables (saves 58 MiB VRAM!)
-            d_sel_prev = upload_weight_zerocopy(need("d.selector_predecessor.weight"));
-            d_sel_next = upload_weight_zerocopy(need("d.selector_successor.weight"));
+            // Defer d_sel_prev/next placement until after target arena allocation (VRAM if >=768 MiB headroom!)
 
             for (int il = 0; il < cfg.d_layers; ++il) {
                 string p = "d.blk." + to_string(il) + ".";
@@ -1285,14 +1520,14 @@ struct Engine {
             L.spilled = spill_layer[il];
 
             if (!L.spilled) {
-                L.wq = upload_weight_arena(arena_target_w, need(p + "attn_q.weight"), true, stripe_scratch, SCRATCH_BYTES);
-                L.wk = upload_weight_arena(arena_target_w, need(p + "attn_k.weight"), true, stripe_scratch, SCRATCH_BYTES);
-                L.wv = upload_weight_arena(arena_target_w, need(p + "attn_v.weight"), true, stripe_scratch, SCRATCH_BYTES);
-                L.wgate = upload_weight_arena(arena_target_w, need(p + "attn_gate.weight"), true, stripe_scratch, SCRATCH_BYTES);
-                L.wo = upload_weight_arena(arena_target_w, need(p + "attn_output.weight"), true, stripe_scratch, SCRATCH_BYTES);
-                L.ffn_gate = upload_weight_arena(arena_target_w, need(p + "ffn_gate.weight"), true, stripe_scratch, SCRATCH_BYTES);
-                L.ffn_up = upload_weight_arena(arena_target_w, need(p + "ffn_up.weight"), true, stripe_scratch, SCRATCH_BYTES);
-                L.ffn_down = upload_weight_arena(arena_target_w, need(p + "ffn_down.weight"), true, stripe_scratch, SCRATCH_BYTES);
+                L.wq = upload_weight_sharded(arena_target_w, need(p + "attn_q.weight"), true, tp_rank, tp_world, true, stripe_scratch, SCRATCH_BYTES);
+                L.wk = upload_weight_sharded(arena_target_w, need(p + "attn_k.weight"), true, tp_rank, tp_world, true, stripe_scratch, SCRATCH_BYTES);
+                L.wv = upload_weight_sharded(arena_target_w, need(p + "attn_v.weight"), true, tp_rank, tp_world, true, stripe_scratch, SCRATCH_BYTES);
+                L.wgate = upload_weight_sharded(arena_target_w, need(p + "attn_gate.weight"), true, tp_rank, tp_world, true, stripe_scratch, SCRATCH_BYTES);
+                L.wo = upload_weight_sharded(arena_target_w, need(p + "attn_output.weight"), false, tp_rank, tp_world, true, stripe_scratch, SCRATCH_BYTES);
+                L.ffn_gate = upload_weight_sharded(arena_target_w, need(p + "ffn_gate.weight"), true, tp_rank, tp_world, true, stripe_scratch, SCRATCH_BYTES);
+                L.ffn_up = upload_weight_sharded(arena_target_w, need(p + "ffn_up.weight"), true, tp_rank, tp_world, true, stripe_scratch, SCRATCH_BYTES);
+                L.ffn_down = upload_weight_sharded(arena_target_w, need(p + "ffn_down.weight"), false, tp_rank, tp_world, true, stripe_scratch, SCRATCH_BYTES);
                 resident_layers++;
             } else {
                 L.spill_bytes = layer_bytes[il];
@@ -1313,6 +1548,26 @@ struct Engine {
                 add_sp(L.ffn_up, L.off_fu, "ffn_up.weight");
                 add_sp(L.ffn_down, L.off_fd, "ffn_down.weight");
                 spilled_layers++;
+            }
+        }
+
+        // Promote sparse selector tables (58 MiB) to GPU VRAM when free headroom >= 768 MiB (0-spill RTX 12GB+)
+        if (cfg.has_draft) {
+            const auto &sp_rt = need("d.selector_predecessor.weight");
+            const auto &sn_rt = need("d.selector_successor.weight");
+            size_t sel_need = a256(sp_rt.bytes) + a256(sn_rt.bytes);
+            size_t f_now = 0, t_now = 0;
+            wizza::hw::query_physical_free_vram(cur_dev, &f_now, &t_now);
+            if (t_now == 0) CU(cudaMemGetInfo(&f_now, &t_now));
+            if (spilled_layers == 0 && f_now >= (768ULL << 20) + sel_need) {
+                arena_sel_w.init(*this, sel_need + 4096);
+                d_sel_prev = upload_weight_arena(arena_sel_w, sp_rt, false, stripe_scratch, SCRATCH_BYTES);
+                d_sel_next = upload_weight_arena(arena_sel_w, sn_rt, false, stripe_scratch, SCRATCH_BYTES);
+                d_sel_in_vram = true;
+            } else {
+                d_sel_prev = upload_weight_zerocopy(sp_rt);
+                d_sel_next = upload_weight_zerocopy(sn_rt);
+                d_sel_in_vram = false;
             }
         }
 
@@ -1406,20 +1661,27 @@ struct Engine {
     }
 
     // Record target forward pass for `rows` tokens into `stream` (capturable as a CUDA Graph when spilled_layers==0!)
-    void emit_target_forward(int rows, bool compute_logits) {
+    void emit_target_forward(int rows, bool compute_logits, bool write_logits = true) {
         const float kq_scale = 1.f / sqrtf(float(cfg.head_dim));
+
+        const bool use_pf8 = (has_fp8 && pf_fp8_mode > 0 && !compute_logits &&
+                              (rows == 32 || rows == 64 || rows == 128));
+        const bool f16_acc = (pf_fp8_mode == 2);
+        uint8_t *fp8_buf = use_pf8 ? reinterpret_cast<uint8_t *>(split_out) : nullptr;
+        float *fp8_sc = use_pf8 ? (split_out + 1048576) : nullptr;
 
         // 1. Decode token embeddings + unit RMSNorm (eps=1e-5)
         embed_decode_norm<<<rows, 256, 0, stream>>>(
             d_embd_stage, tok_embd_cpu.type, cfg.n_embd, tok_embd_cpu.bytes,
             h_buf, 1, cfg.rms_eps);
 
-        // Layer 0 pre-attn norm + quant (layers 1..51 are fused into the end of layer il-1!)
+        // Layer 0 pre-attn norm + quant (+ fused FP8 quant when prefill FP8 is active!)
         bool need_fp0 = is_fp_type(layers[0].wq.type) || is_fp_type(layers[0].wk.type) ||
                         is_fp_type(layers[0].wv.type) || is_fp_type(layers[0].wgate.type) ||
                         (!layers[0].wq.striped && !is_fp_type(layers[0].wq.type) && (layers[0].wq.n & 31));
         rms_norm_quant<<<rows, 256, 0, stream>>>(
-            h_buf, layers[0].attn_norm, norm_buf, act_q, cfg.n_embd, cfg.rms_eps, int(need_fp0));
+            h_buf, layers[0].attn_norm, norm_buf, act_q, cfg.n_embd, cfg.rms_eps, int(need_fp0),
+            use_pf8 ? fp8_buf : nullptr, use_pf8 ? fp8_sc : nullptr);
 
         // Optional tap at layer 0 (if ever configured)
         if (cfg.has_draft && tap_index_of_layer[0] >= 0) {
@@ -1462,87 +1724,126 @@ struct Engine {
             W wq, wk, wv, wgate, wo, fg, fu, fd;
             bind_layer_ptrs(L, stg, wq, wk, wv, wgate, wo, fg, fu, fd);
 
-            // Fused triple (wq, wgate, wk) on main stream || Deterministic Split-K wv completely hidden on aux!
-            dispatch_qkvg(wq, wgate, wk, wv, norm_buf, act_q, q_buf, gate_buf, k_buf, v_buf,
-                          P, rows, 0, stream, aux, ev_main, ev_aux, has_tc != 0, splitk_buf);
+            // Fused 4-way/triple (wq, wgate, wk, wv) — FP8 activations already fused in prior norm!
+            if (use_pf8 && wq.striped && wgate.striped && wk.striped && wv.striped &&
+                wq.type == wgate.type && wq.type == wk.type &&
+                wq.n == wgate.n && wq.n == wk.n && wq.n == wv.n) {
+                dispatch_fp8_qkvg(wq, wgate, wk, wv, fp8_buf, fp8_sc, q_buf, gate_buf, k_buf, v_buf,
+                                  P, rows, 0, stream, aux, ev_main, ev_aux, f16_acc);
+            } else {
+                dispatch_qkvg(wq, wgate, wk, wv, norm_buf, act_q, q_buf, gate_buf, k_buf, v_buf,
+                              P, rows, 0, stream, aux, ev_main, ev_aux, has_tc != 0, splitk_buf);
+            }
 
             // Fused QK-norm + conditional RoPE_NORM (SWA only; Global = NoPE!) + KV store
+            const int n_head_loc = cfg.n_head / tp_world;
+            const int n_kv_loc = cfg.n_head_kv / tp_world;
             int is_swa = cfg.swa_pattern[il];
             int use_q8 = (!is_swa && global_kv_q8) ? 1 : 0;
-            qk_norm_rope_store_target<<<dim3(cfg.n_head + cfg.n_head_kv, rows), 32, 0, stream>>>(
+            qk_norm_rope_store_target<<<dim3(n_head_loc + n_kv_loc, rows), 32, 0, stream>>>(
                 q_buf, k_buf, v_buf, L.attn_q_norm, L.attn_k_norm,
                 k_cache[il], v_cache[il], k_pages_dev[il], v_pages_dev[il],
                 k_q8_pages_dev[il], v_q8_pages_dev[il], k_sc_pages_dev[il], v_sc_pages_dev[il],
-                d_pos, cfg.n_head, cfg.n_head_kv,
+                d_pos, n_head_loc, n_kv_loc,
                 is_swa, is_swa ? swa_ring : 0, use_q8, cfg.freq_base, cfg.rms_eps);
 
             // Cooperative Flash Prefill (8Q x 32K, fused gate+quant) for wide batches & SWA verify;
             // Split-K Flash-Decoding for decode and long-context global verify!
             bool wo_fp = is_fp_type(wo.type);
-            if(tc_prefill && rows==64 && !compute_logits) {
-                muse_tc_prefill<<<dim3((rows+3)/4,cfg.n_head_kv),128,0,stream>>>(
-                    q_buf,gate_buf,k_cache[il],v_cache[il],k_pages_dev[il],v_pages_dev[il],
-                    k_q8_pages_dev[il],v_q8_pages_dev[il],k_sc_pages_dev[il],v_sc_pages_dev[il],
-                    norm_buf,act_q,d_pos,rows,is_swa?cfg.n_swa:0,is_swa?swa_ring:0,
-                    use_q8,kq_scale,int(wo_fp));
-            } else if (rows >= 32 || (is_swa && rows >= 8 && !tree_pending)) {
+            if (has_sm80 && use_fa2 && rows >= 16 && !compute_logits) {
+                muse_fa2_gqa16_prefill<<<dim3((rows + 7) / 8, n_kv_loc), 256, 0, stream>>>(
+                    q_buf, gate_buf, k_cache[il], v_cache[il], k_pages_dev[il], v_pages_dev[il],
+                    k_q8_pages_dev[il], v_q8_pages_dev[il], k_sc_pages_dev[il], v_sc_pages_dev[il],
+                    norm_buf, act_q, d_pos, rows, is_swa ? cfg.n_swa : 0, is_swa ? swa_ring : 0,
+                    use_q8, kq_scale, int(wo_fp));
+            } else if (has_sm80 && use_fa2 && rows >= 4 && compute_logits) {
+                int n_splits = is_swa ? min(ATTN_SPLITS_GLOBAL, (rows <= 8 ? 16 : 8)) : ATTN_SPLITS_GLOBAL;
+                muse_fa2_gqa16_split<<<dim3(n_splits, n_kv_loc, (rows + 7) / 8), 256, 0, stream>>>(
+                    q_buf, k_cache[il], v_cache[il], k_pages_dev[il], v_pages_dev[il],
+                    k_q8_pages_dev[il], v_q8_pages_dev[il], k_sc_pages_dev[il], v_sc_pages_dev[il],
+                    split_out, split_m, split_l,
+                    d_pos, rows, n_splits, is_swa ? cfg.n_swa : 0, is_swa ? swa_ring : 0, use_q8, kq_scale);
+                gqa16_reduce_gate_quant<<<dim3(n_head_loc, rows), 128, 0, stream>>>(
+                    split_out, split_m, split_l, gate_buf, norm_buf, act_q, n_splits, int(wo_fp));
+            } else if (rows >= 32 || (is_swa && rows >= 8 && !tree_pending && !tree_v2_pending)) {
                 // The sliding window and global Q8 workload have different reuse.
                 int qt=attn_tile[rows>=32];
                 switch(qt){
-                case 1: gqa16_flash_prefill<1><<<dim3(rows,cfg.n_head_kv*4,cfg.n_head_kv),32,0,stream>>>(
+                case 1: gqa16_flash_prefill<1><<<dim3(rows,n_kv_loc*4,n_kv_loc),32,0,stream>>>(
                     q_buf, gate_buf, k_cache[il], v_cache[il], k_pages_dev[il], v_pages_dev[il],
                     k_q8_pages_dev[il], v_q8_pages_dev[il], k_sc_pages_dev[il], v_sc_pages_dev[il],
                     norm_buf, act_q, d_pos, rows, is_swa ? cfg.n_swa : 0, is_swa ? swa_ring : 0,
                     use_q8, kq_scale, int(wo_fp)); break;
-                case 2: gqa16_flash_prefill<2><<<dim3((rows+1)/2,cfg.n_head_kv*4,cfg.n_head_kv),64,0,stream>>>(
+                case 2: gqa16_flash_prefill<2><<<dim3((rows+1)/2,n_kv_loc*4,n_kv_loc),64,0,stream>>>(
                     q_buf, gate_buf, k_cache[il], v_cache[il], k_pages_dev[il], v_pages_dev[il],
                     k_q8_pages_dev[il], v_q8_pages_dev[il], k_sc_pages_dev[il], v_sc_pages_dev[il],
                     norm_buf, act_q, d_pos, rows, is_swa ? cfg.n_swa : 0, is_swa ? swa_ring : 0,
                     use_q8, kq_scale, int(wo_fp)); break;
-                case 4: gqa16_flash_prefill<4><<<dim3((rows+3)/4,cfg.n_head_kv*4,cfg.n_head_kv),128,0,stream>>>(
+                case 4: gqa16_flash_prefill<4><<<dim3((rows+3)/4,n_kv_loc*4,n_kv_loc),128,0,stream>>>(
                     q_buf, gate_buf, k_cache[il], v_cache[il], k_pages_dev[il], v_pages_dev[il],
                     k_q8_pages_dev[il], v_q8_pages_dev[il], k_sc_pages_dev[il], v_sc_pages_dev[il],
                     norm_buf, act_q, d_pos, rows, is_swa ? cfg.n_swa : 0, is_swa ? swa_ring : 0,
                     use_q8, kq_scale, int(wo_fp)); break;
-                case 8: gqa16_flash_prefill<8><<<dim3((rows+7)/8,cfg.n_head_kv*4,cfg.n_head_kv),256,0,stream>>>(
+                case 8: gqa16_flash_prefill<8><<<dim3((rows+7)/8,n_kv_loc*4,n_kv_loc),256,0,stream>>>(
                     q_buf, gate_buf, k_cache[il], v_cache[il], k_pages_dev[il], v_pages_dev[il],
                     k_q8_pages_dev[il], v_q8_pages_dev[il], k_sc_pages_dev[il], v_sc_pages_dev[il],
                     norm_buf, act_q, d_pos, rows, is_swa ? cfg.n_swa : 0, is_swa ? swa_ring : 0,
                     use_q8, kq_scale, int(wo_fp)); break;
                 }
             } else {
-                int n_splits = is_swa ? ATTN_SPLITS_SWA : ATTN_SPLITS_GLOBAL;
-                gqa16_flash_split<<<dim3(n_splits, cfg.n_head_kv, rows), 256, 0, stream>>>(
+                int n_splits = is_swa ? ATTN_SPLITS_SWA : ((rows == 1) ? 32 : ATTN_SPLITS_GLOBAL);
+                gqa16_flash_split<<<dim3(n_splits, n_kv_loc, rows), 256, 0, stream>>>(
                     q_buf, k_cache[il], v_cache[il], k_pages_dev[il], v_pages_dev[il],
                     k_q8_pages_dev[il], v_q8_pages_dev[il], k_sc_pages_dev[il], v_sc_pages_dev[il],
                     split_out, split_m, split_l,
                     d_pos, n_splits, is_swa ? cfg.n_swa : 0, is_swa ? swa_ring : 0, use_q8, kq_scale);
-                gqa16_reduce_gate_quant<<<dim3(cfg.n_head, rows), 128, 0, stream>>>(
+                gqa16_reduce_gate_quant<<<dim3(n_head_loc, rows), 128, 0, stream>>>(
                     split_out, split_m, split_l, gate_buf, norm_buf, act_q, n_splits, int(wo_fp));
             }
 
-            // Output projection wo
-            dispatch_mm(wo, norm_buf, act_q, o_buf, P, rows, 0, stream, P, has_tc != 0);
+            // Output projection wo (+ real TP=2 AllReduce after row-sharded wo!)
+            if (use_pf8 && wo.striped) {
+                act_q_to_fp8_prefill<<<rows, 256, 0, stream>>>(act_q, fp8_buf, fp8_sc, wo.n, 0);
+                dispatch_fp8_mm(wo, fp8_buf, fp8_sc, o_buf, P, rows, 0, stream, f16_acc);
+            } else {
+                dispatch_mm(wo, norm_buf, act_q, o_buf, P, rows, 0, stream, P, has_tc != 0);
+            }
+            if (tp_world == 2 && tp2.enabled) {
+                tp2.allreduce(tp_rank, rows, cfg.n_embd, o_buf, o_buf, stream);
+            }
 
-            // Fused post_attn_norm(1e-8) + residual + ffn_norm(1e-5) + quant
+            // Fused post_attn_norm(1e-8) + residual + ffn_norm(1e-5) + quant (+ fused FP8 quant!)
             bool ffn_fp = is_fp_type(fg.type) || is_fp_type(fu.type);
+            bool ffn_pf8 = use_pf8 && fg.striped && fu.striped && fg.type == fu.type && fg.n == fu.n && fg.m == fu.m;
             fused_post_res_pre_quant<<<rows, 256, 0, stream>>>(
                 h_buf, o_buf, L.post_attn_norm, L.ffn_norm, norm_buf, act_q,
-                nullptr, -1, 0, cfg.n_embd, cfg.post_eps, cfg.rms_eps, int(ffn_fp));
+                nullptr, -1, 0, cfg.n_embd, cfg.post_eps, cfg.rms_eps, int(ffn_fp),
+                ffn_pf8 ? fp8_buf : nullptr, ffn_pf8 ? fp8_sc : nullptr);
 
-            // Fused dual (ffn_gate, ffn_up) in ONE grid launch (zero fork/join stream barriers!)
-            if(gate_mma[rows] && muse_gate_shape(fg,fu))
+            // Fused dual (ffn_gate, ffn_up) — FP8 activations already fused in norm above!
+            if (ffn_pf8) {
+                dispatch_fp8_dual(fg, fu, fp8_buf, fp8_sc, gate_buf, up_buf, P, rows, 0, stream, f16_acc);
+            } else if(gate_mma[rows] && muse_gate_shape(fg,fu))
                 muse_gate_launch(fg,fu,act_q,gate_buf,up_buf,rows,stream);
             else dispatch_dual_mm(fg, fu, norm_buf, act_q, gate_buf, up_buf, P, rows, 0,
                              stream, aux, ev_main, ev_aux, P, has_tc != 0);
 
-            // Fused SwiGLU + quant
+            // Fused SwiGLU + quant (local n_ff / tp_world!)
+            const int n_ff_loc = cfg.n_ff / tp_world;
             bool fd_fp = is_fp_type(fd.type);
-            fused_swiglu_quant<<<dim3((cfg.n_ff + 255) / 256, 1, rows), 256, 0, stream>>>(
-                gate_buf, up_buf, norm_buf, act_q, cfg.n_ff, int(fd_fp));
+            fused_swiglu_quant<<<dim3((n_ff_loc + 255) / 256, 1, rows), 256, 0, stream>>>(
+                gate_buf, up_buf, norm_buf, act_q, n_ff_loc, int(fd_fp));
 
-            // ffn_down
-            dispatch_mm(fd, norm_buf, act_q, o_buf, P, rows, 0, stream, P, has_tc != 0);
+            // ffn_down (+ real TP=2 AllReduce after row-sharded ffn_down!)
+            if (use_pf8 && fd.striped) {
+                act_q_to_fp8_prefill<<<rows, 256, 0, stream>>>(act_q, fp8_buf, fp8_sc, fd.n, 0);
+                dispatch_fp8_mm(fd, fp8_buf, fp8_sc, o_buf, P, rows, 0, stream, f16_acc);
+            } else {
+                dispatch_mm(fd, norm_buf, act_q, o_buf, P, rows, 0, stream, P, has_tc != 0);
+            }
+            if (tp_world == 2 && tp2.enabled) {
+                tp2.allreduce(tp_rank, rows, cfg.n_embd, o_buf, o_buf, stream);
+            }
 
             // Once ffn_down finishes reading spill_stage[stg], immediately prefetch spilled_ids[spill_cursor + 2] into it!
             if (L.spilled) {
@@ -1570,14 +1871,16 @@ struct Engine {
                 next_w = output_norm;
                 next_fp = is_fp_type(output_w.type);
             }
+            bool next_pf8 = (il + 1 < cfg.n_layer) && use_pf8;
             fused_post_res_pre_quant<<<rows, 256, 0, stream>>>(
                 h_buf, o_buf, L.post_ffn_norm, next_w, norm_buf, act_q,
                 cfg.has_draft ? tap_buf : nullptr, tap_slot, cfg.n_taps,
-                cfg.n_embd, cfg.post_eps, cfg.rms_eps, int(next_fp));
+                cfg.n_embd, cfg.post_eps, cfg.rms_eps, int(next_fp),
+                next_pf8 ? fp8_buf : nullptr, next_pf8 ? fp8_sc : nullptr);
         }
 
         if (compute_logits) {
-            emit_head(rows, fused_head[rows]);
+            emit_head(rows, fused_head[rows], write_logits);
         }
     }
 
@@ -1596,16 +1899,11 @@ struct Engine {
             kv_fp = kv_fp || is_fp_type(dlayers[il].wk.type) || is_fp_type(dlayers[il].wv.type);
         rms_norm_quant<<<n, 256, 0, stream>>>(o_buf, d_enc_norm, norm_buf, act_q, cfg.n_embd, cfg.rms_eps, int(kv_fp));
 
-        // 4. For each draft layer, project K & V concurrently -> k_norm + RoPE_NEOX -> store in draft SWA ring
+        // 4. For each draft layer, project K & V via fused dual launch -> k_norm + RoPE_NEOX -> store in draft SWA ring
         for (int il = 0; il < cfg.d_layers; ++il) {
             const auto &dl = dlayers[il];
-            CU(cudaEventRecord(ev_main, stream));
-            CU(cudaStreamWaitEvent(aux, ev_main, 0));
-
-            dispatch_mm(dl.wk, norm_buf, act_q, k_buf, P, n, 0, stream, P, has_tc != 0);
-            dispatch_mm(dl.wv, norm_buf, act_q, v_buf, P, n, 0, aux, P, has_tc != 0);
-            CU(cudaEventRecord(ev_aux, aux));
-            CU(cudaStreamWaitEvent(stream, ev_aux, 0));
+            dispatch_dual_mm(dl.wk, dl.wv, norm_buf, act_q, k_buf, v_buf, P, n, 0,
+                             stream, aux, ev_main, ev_aux, P, has_tc != 0);
 
             draft_inject_kv_neox<<<dim3(cfg.d_head_kv, n), 32, 0, stream>>>(
                 k_buf, v_buf, dl.attn_k_norm, dk_cache[il], dv_cache[il],
@@ -1638,26 +1936,31 @@ struct Engine {
                 norm_buf, d_dyn_buf, dl.attn_conv_base, d_conv_buf, act_q,
                 cfg.n_embd, n_groups, dyn_stride, int(qkv_fp));
 
-            // Concurrent Q on main, K+V on aux
-            CU(cudaEventRecord(ev_main, stream));
-            CU(cudaStreamWaitEvent(aux, ev_main, 0));
-
-            dispatch_mm(dl.wq, d_conv_buf, act_q, q_buf, P, B, 0, stream);
-            dispatch_mm(dl.wk, d_conv_buf, act_q, k_buf, P, B, 0, aux);
-            dispatch_mm(dl.wv, d_conv_buf, act_q, v_buf, P, B, 0, aux);
-            CU(cudaEventRecord(ev_aux, aux));
-            CU(cudaStreamWaitEvent(stream, ev_aux, 0));
+            // Fused triple (wq, wk, wv) in ONE grid launch (eliminates 10 stream barriers/propose!)
+            dispatch_triple_mm(dl.wq, dl.wk, dl.wv, d_conv_buf, act_q, q_buf, k_buf, v_buf,
+                               P, B, 0, stream, aux, ev_main, ev_aux);
 
             // QK-norm + RoPE_NEOX -> store noise K/V in scratch
             draft_qk_norm_rope_neox<<<dim3(cfg.d_head + cfg.d_head_kv, B), 32, 0, stream>>>(
                 q_buf, k_buf, v_buf, dl.attn_q_norm, dl.attn_k_norm,
                 dk_noise, dv_noise, d_pos, cfg.d_head, cfg.d_head_kv, cfg.freq_base, cfg.rms_eps);
 
-            // Non-causal SWA GQA 4:1 attention + direct quant for wo
+            // Cooperative Split-K non-causal SWA GQA 4:1 attention (reads 42 MB ring 1-2x instead of 16x!)
+            // Uses dead o_buf (<= 2.0 MB <= 5.0 MB) + split_m + split_l (0 extra VRAM!).
             bool wo_fp = is_fp_type(dl.wo.type);
-            draft_noncausal_swa_attn_quant<<<dim3(cfg.d_head_kv, B), 128, 0, stream>>>(
-                q_buf, dk_cache[il], dv_cache[il], dk_noise, dv_noise,
-                d_conv_buf, act_q, d_pos, B, cfg.d_head_kv, cfg.d_swa, draft_ring, kq_scale, int(wo_fp));
+            if (B >= 2 && B <= 16 && cfg.d_head == cfg.d_head_kv * 4) {
+                constexpr int D_SPLITS = 8;
+                draft_noncausal_swa_attn_split<<<dim3(D_SPLITS, cfg.d_head_kv, (B + 7) / 8), 256, 0, stream>>>(
+                    q_buf, dk_cache[il], dv_cache[il], dk_noise, dv_noise,
+                    o_buf, split_m, split_l, d_pos, B, cfg.d_head_kv, D_SPLITS,
+                    cfg.d_swa, draft_ring, kq_scale);
+                draft_swa_reduce_quant<<<dim3(cfg.d_head, B), 128, 0, stream>>>(
+                    o_buf, split_m, split_l, d_conv_buf, act_q, cfg.d_head, D_SPLITS, int(wo_fp));
+            } else {
+                draft_noncausal_swa_attn_quant<<<dim3(cfg.d_head_kv, B), 128, 0, stream>>>(
+                    q_buf, dk_cache[il], dv_cache[il], dk_noise, dv_noise,
+                    d_conv_buf, act_q, d_pos, B, cfg.d_head_kv, cfg.d_swa, draft_ring, kq_scale, int(wo_fp));
+            }
 
             // wo projection
             dispatch_mm(dl.wo, d_conv_buf, act_q, o_buf, P, B, 0, stream);
@@ -1733,9 +2036,15 @@ struct Engine {
             memcpy(h_embd_stage + size_t(i) * rb, tok_embd_cpu.p + size_t(tid) * rb, rb);
         }
         *h_pos = cur_pos;
-        h_pos[1] = int(tree_arm);
         CU(cudaMemcpyAsync(d_embd_stage, h_embd_stage, size_t(n) * rb, cudaMemcpyHostToDevice, stream));
-        CU(cudaMemcpyAsync(d_pos, h_pos, 2*sizeof(int), cudaMemcpyHostToDevice, stream));
+        if (tree_v2_arm) {
+            h_tree->pos = cur_pos;
+            h_tree->mode = 2;
+            CU(cudaMemcpyAsync(d_tree, h_tree, sizeof(TreeState), cudaMemcpyHostToDevice, stream));
+        } else {
+            h_pos[1] = int(tree_arm);
+            CU(cudaMemcpyAsync(d_pos, h_pos, 2*sizeof(int), cudaMemcpyHostToDevice, stream));
+        }
         if (anchor) {
             *h_anchor = *anchor;
             CU(cudaMemcpyAsync(d_anchor, h_anchor, sizeof(int), cudaMemcpyHostToDevice, stream));
@@ -1763,10 +2072,11 @@ struct Engine {
     }
 
     void reset() {
-        tree_arm = defer_best = tree_pending = false;
+        tree_arm = tree_v2_arm = defer_best = tree_pending = tree_v2_pending = false;
         tree_pick = -1;
         pos = 0;
         draft_pos = 0;
+        ngram_clear();
         for (auto &s : snaps) s.valid = false;
     }
 
@@ -1804,6 +2114,7 @@ struct Engine {
         }
         s.pos = pos;
         s.draft_pos = draft_pos;
+        s.ngram_hist = ngram_hist;
         s.valid = true;
         return pos;
     }
@@ -1813,7 +2124,7 @@ struct Engine {
             throw runtime_error("Muse prefix snapshot unavailable");
         sync_stream();
         if (io_stream) CU(cudaStreamSynchronize(io_stream));
-        tree_arm = tree_pending = defer_best = false;
+        tree_arm = tree_v2_arm = tree_pending = tree_v2_pending = defer_best = false;
         tree_pick = -1;
         const PrefixSnap &s = snaps[slot];
         size_t rows = size_t(min(s.pos, swa_ring));
@@ -1839,6 +2150,8 @@ struct Engine {
         }
         pos = s.pos;
         draft_pos = s.draft_pos;
+        ngram_hist = s.ngram_hist;
+        ngram_rebuild();
         for (int k = 0; k < MAX_SNAPS; ++k) {
             if (k != slot && snaps[k].valid && snaps[k].pos > pos)
                 snaps[k].valid = false;
@@ -1861,6 +2174,7 @@ struct Engine {
             draft_pos = pos + 1;
         }
         pos += 1;
+        ngram_push_one(tok_id);
         if (!compute_logits) {
             return 0;
         }
@@ -1881,11 +2195,20 @@ struct Engine {
         ensure_global_pages(pos + n);
         if (tree_arm && (!do_logits || (n!=8 && n!=16) || !cfg.has_draft))
             throw runtime_error("Invalid Muse branch geometry");
+        if (tree_v2_arm && (!do_logits || n != h_tree->n_nodes || !cfg.has_draft))
+            throw runtime_error("Invalid Muse tree v2 geometry");
+        tree_rows = n;
+        tree_pending = tree_arm;
+        tree_v2_pending = tree_v2_arm;
+        for (int i = 0; i < n; ++i) last_batch_toks[i] = toks[i];
         stage_tokens_and_pos(toks, n, pos);
-        tree_rows = n; tree_pending = tree_arm; tree_arm = false; tree_pick=-1;
+        tree_arm = false;
+        tree_v2_arm = false;
+        tree_pick = -1;
         if (do_logits) {
             bool can_graph = (n == 1 || n == 4 || n == 8 || n == 16);
-            launch_or_capture(tree_pending ? g_tree[n==16] : g_target_logits[n], can_graph, [&] { emit_target_forward(n, true); });
+            GraphSlot &gs = tree_v2_pending ? g_tree_v2[n] : (tree_pending ? g_tree[n==16] : g_target_logits[n]);
+            launch_or_capture(gs, can_graph, [&] { emit_target_forward(n, true); });
         } else if ((n == 64 || n == 128) && spilled_layers == 0) {
             int gi = (verify == 0 && cfg.has_draft) ? 1 : 0;
             launch_or_capture(g_prefill[gi+(n==128 ? 2 : 0)], true, [&] {
@@ -1894,6 +2217,7 @@ struct Engine {
             });
             if (gi == 1) draft_pos = pos + n;
             pos += n;
+            for (int i = 0; i < n; ++i) ngram_push_one(toks[i]);
             return;
         } else {
             emit_target_forward(n, false);
@@ -1905,6 +2229,7 @@ struct Engine {
                 draft_pos = pos + n;
             }
             pos += n;
+            for (int i = 0; i < n; ++i) ngram_push_one(toks[i]);
             return;
         }
         // GPU sampling immediately consumes logits on this stream. Skip the
@@ -1922,6 +2247,92 @@ struct Engine {
         if (out_best) memcpy(out_best, h_best, size_t(n) * sizeof(int));
     }
 
+    void run_greedy_verify(const int *toks, int n, int *out_best) {
+        if (n < 1 || n > MAX_VERIFY)
+            throw runtime_error("Invalid greedy verify size: " + to_string(n));
+        if (pos + n > ctx) throw runtime_error("Context limit exceeded in greedy verify");
+        ensure_global_pages(pos + n);
+        if (tree_v2_arm && (n != h_tree->n_nodes || !cfg.has_draft))
+            throw runtime_error("Invalid Muse tree v2 greedy geometry");
+        tree_rows = n;
+        tree_pending = false;
+        tree_v2_pending = tree_v2_arm;
+        for (int i = 0; i < n; ++i) last_batch_toks[i] = toks[i];
+        stage_tokens_and_pos(toks, n, pos);
+        tree_arm = false;
+        tree_v2_arm = false;
+        tree_pick = -1;
+        defer_best = false;
+        bool can_graph = (n == 1 || n == 4 || n == 8 || n == 16);
+        GraphSlot &gs = tree_v2_pending ? g_tree_v2_greedy[n] : g_target_greedy[n];
+        launch_or_capture(gs, can_graph, [&] { emit_target_forward(n, true, false); });
+        CU(cudaMemcpyAsync(h_best, row_best, size_t(n) * sizeof(int), cudaMemcpyDeviceToHost, stream));
+        sync_stream();
+        memcpy(out_best, h_best, size_t(n) * sizeof(int));
+    }
+
+    void set_tree(int n_nodes, const int *depths, const uint16_t *masks, int defer) {
+        if (!cfg.has_draft || n_nodes < 1 || n_nodes > MAX_VERIFY || !depths || !masks)
+            throw runtime_error("Invalid set_tree args");
+        if (depths[0] != 0 || (masks[0] & 1u) != 1u)
+            throw runtime_error("Invalid tree root");
+        for (int t = 0; t < n_nodes; ++t) {
+            uint32_t m = uint32_t(masks[t]);
+            int d = depths[t];
+            if (d < 0 || d > t || (m >> (t + 1)) != 0u || ((m >> t) & 1u) == 0u)
+                throw runtime_error("Invalid tree mask/depth");
+            int cnt = 0;
+            for (uint32_t x = m; x; x &= x - 1u) ++cnt;
+            if (cnt != d + 1) throw runtime_error("Tree mask popcount != depth + 1");
+        }
+        h_tree->n_nodes = n_nodes;
+        h_tree->path_len = 0;
+        for (int t = 0; t < 16; ++t) {
+            h_tree->depth[t] = (t < n_nodes) ? depths[t] : 0;
+            h_tree->mask[t] = (t < n_nodes) ? masks[t] : 0;
+            h_tree->path_slots[t] = 0;
+        }
+        tree_arm = false;
+        tree_v2_arm = true;
+        defer_best = (defer != 0);
+    }
+
+    void commit_path(int path_len, const int *path_slots) {
+        if (!tree_v2_pending) throw runtime_error("commit_path without armed tree v2");
+        if (path_len < 1 || path_len > tree_rows || !path_slots || path_slots[0] != 0)
+            throw runtime_error("Invalid commit_path args");
+        for (int k = 1; k < path_len; ++k) {
+            if (path_slots[k] <= path_slots[k - 1] || path_slots[k] >= tree_rows)
+                throw runtime_error("path_slots must be strictly increasing within tree_rows");
+        }
+        int slot = h_commit_slot & 3;
+        h_commit_slot++;
+        if (slot == 0) CU(cudaEventSynchronize(ev_commit));
+        TreeState &ct = h_commit_tree[slot];
+        ct.pos = pos;
+        ct.mode = 0;
+        ct.n_nodes = tree_rows;
+        ct.path_len = path_len;
+        for (int k = 0; k < 16; ++k) ct.path_slots[k] = (k < path_len) ? path_slots[k] : 0;
+        CU(cudaMemcpyAsync(d_tree, &ct, sizeof(TreeState), cudaMemcpyHostToDevice, stream));
+        CU(cudaEventRecord(ev_commit, stream));
+        if (path_len > 1) {
+            compact_tree_path_kv<<<cfg.n_layer + 1, 256, 0, stream>>>(
+                d_tree, cfg.n_layer, swa_ring, cfg.n_head_kv * cfg.head_dim, int(global_kv_q8),
+                d_k_swa_all, d_v_swa_all, d_k_pages_all, d_v_pages_all,
+                d_k_q8_all, d_v_q8_all, d_k_sc_all, d_v_sc_all,
+                d_swa_pat, cfg.has_draft ? tap_buf : nullptr, TAP_P);
+        }
+        tree_v2_pending = false;
+        tree_pick = -1;
+        if (cfg.has_draft) {
+            launch_or_capture(g_commit[path_len], path_len <= MAX_VERIFY, [&]{ emit_draft_commit(path_len); });
+            draft_pos = pos + path_len;
+        }
+        pos += path_len;
+        for (int k = 0; k < path_len; ++k) ngram_push_one(last_batch_toks[path_slots[k]]);
+    }
+
     // Commit `n_accepted` rows (`1 .. MAX_VERIFY`) from the most recent verify batch
     void commit(int n_accepted) {
         if (n_accepted < 1 || n_accepted > MAX_VERIFY)
@@ -1935,14 +2346,17 @@ struct Engine {
             tree_pending=false; tree_pick=-1;
         }
         if (cfg.has_draft) {
-            CU(cudaEventSynchronize(ev_commit));
-            *h_commit_pos = pos;
-            CU(cudaMemcpyAsync(d_pos, h_commit_pos, sizeof(int), cudaMemcpyHostToDevice, stream));
+            int slot = h_commit_slot & 3;
+            h_commit_slot++;
+            if (slot == 0) CU(cudaEventSynchronize(ev_commit));
+            h_commit_pos[slot] = pos;
+            CU(cudaMemcpyAsync(d_pos, h_commit_pos + slot, sizeof(int), cudaMemcpyHostToDevice, stream));
             CU(cudaEventRecord(ev_commit, stream));
-            launch_or_capture(g_commit[n_accepted], n_accepted<=4, [&]{emit_draft_commit(n_accepted);});
+            launch_or_capture(g_commit[n_accepted], n_accepted <= MAX_VERIFY, [&]{emit_draft_commit(n_accepted);});
             draft_pos = pos + n_accepted;
         }
         pos += n_accepted;
+        for (int k = 0; k < n_accepted; ++k) ngram_push_one(last_batch_toks[k]);
     }
 
     // Propose `n_draft` (1..15) tokens via DFlash2 AND walk selector lattice on GPU!
@@ -2031,6 +2445,570 @@ struct Engine {
         CU(cudaMemcpyAsync(out_vals, sf_vals, size_t(rows) * SF_CAP * sizeof(float), cudaMemcpyDeviceToHost, stream));
         sync_stream();
     }
+
+    // ========================================================================
+    // Wave 7: Zero-Python C++ EAGLE-2 Expected-Length Hybrid N-gram Tree Round
+    // 100% Lossless (exact Leviathan + without-replacement sibling/N-gram!)
+    // ========================================================================
+    void sample_filter_async(int rows, float temp, int top_k, float min_p, int need_sum) {
+        if (top_k > 0 && top_k <= 256) {
+            CU(cudaMemsetAsync(sf_hist, 0, size_t(rows) * 256 * sizeof(int), stream));
+            sf_histogram<<<dim3(128, rows), 256, 0, stream>>>(logits_buf, row_max, sf_hist, cfg.n_vocab);
+        }
+        sf_find_floor<<<rows, 1, 0, stream>>>(
+            sf_hist, row_max, sf_floor, sf_counts, sf_sums, top_k, temp, min_p);
+        sf_collect<<<dim3(128, rows), 256, 0, stream>>>(
+            logits_buf, row_max, sf_floor, sf_counts, sf_sums, sf_ids, sf_vals,
+            cfg.n_vocab, 1.f / fmaxf(temp, 1e-6f), need_sum);
+        CU(cudaMemcpyAsync(h_sf_counts, sf_counts, size_t(rows) * sizeof(int), cudaMemcpyDeviceToHost, stream));
+        if (need_sum)
+            CU(cudaMemcpyAsync(h_sf_sums, sf_sums, size_t(rows) * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        CU(cudaMemcpyAsync(h_sf_ids, sf_ids, size_t(rows) * SF_CAP * sizeof(int), cudaMemcpyDeviceToHost, stream));
+        CU(cudaMemcpyAsync(h_sf_vals, sf_vals, size_t(rows) * SF_CAP * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    }
+
+    void cpp_filtered_dist(int row, bool use_gpu_filter, float temp, int top_k, float top_p, float min_p,
+                           int need_full_sum, vector<int> &out_ids, vector<double> &out_probs) {
+        struct Pair { float v; int id; };
+        vector<Pair> cands;
+        bool got_full_sum = false;
+        double full_sum_val = 0.0;
+
+        if (use_gpu_filter) {
+            int cnt = h_sf_counts[row];
+            if (cnt > 0 && cnt <= SF_CAP) {
+                const int *id_p = h_sf_ids + size_t(row) * SF_CAP;
+                const float *vl_p = h_sf_vals + size_t(row) * SF_CAP;
+                cands.resize(cnt);
+                for (int i = 0; i < cnt; ++i) cands[i] = {vl_p[i], id_p[i]};
+                if (need_full_sum && top_k <= 0 && top_p < 1.0f) {
+                    full_sum_val = double(h_sf_sums[row]);
+                    got_full_sum = (full_sum_val > 0.0);
+                }
+            }
+        }
+        if (cands.empty()) {
+            // Exact full-row fallback (runs only if top_k==0 && min_p==0 or histogram tie overflow!)
+            if (h_logits_fallback.size() < size_t(cfg.n_vocab)) h_logits_fallback.resize(cfg.n_vocab);
+            CU(cudaMemcpyAsync(h_logits_fallback.data(), logits_buf + size_t(row) * cfg.n_vocab,
+                               size_t(cfg.n_vocab) * sizeof(float), cudaMemcpyDeviceToHost, stream));
+            sync_stream();
+            const float *lr = h_logits_fallback.data();
+            if (top_k > 0 && top_k < cfg.n_vocab) {
+                cands.resize(cfg.n_vocab);
+                for (int i = 0; i < cfg.n_vocab; ++i) cands[i] = {lr[i], i};
+                std::nth_element(cands.begin(), cands.begin() + top_k, cands.end(),
+                                 [](const Pair &a, const Pair &b) {
+                                     return (a.v != b.v) ? (a.v > b.v) : (a.id < b.id);
+                                 });
+                cands.resize(top_k);
+            } else if (min_p > 0.f && top_p >= 1.f) {
+                float vmax = -1e38f;
+                int best_i = 0;
+                for (int i = 0; i < cfg.n_vocab; ++i) {
+                    if (lr[i] > vmax) { vmax = lr[i]; best_i = i; }
+                }
+                float thr = vmax + temp * logf(min_p) - 1e-4f;
+                for (int i = 0; i < cfg.n_vocab; ++i) {
+                    if (lr[i] >= thr) cands.push_back({lr[i], i});
+                }
+                if (cands.empty()) cands.push_back({vmax, best_i});
+            } else {
+                cands.resize(cfg.n_vocab);
+                for (int i = 0; i < cfg.n_vocab; ++i) cands[i] = {lr[i], i};
+            }
+        }
+
+        std::sort(cands.begin(), cands.end(), [](const Pair &a, const Pair &b) {
+            return (a.v != b.v) ? (a.v > b.v) : (a.id < b.id);
+        });
+        if (top_k > 0 && top_k < int(cands.size())) cands.resize(top_k);
+
+        int m = int(cands.size());
+        double vmax = double(cands[0].v);
+        double inv_t = 1.0 / double(max(temp, 1e-6f));
+        out_ids.resize(m);
+        out_probs.resize(m);
+        double sum_e = 0.0;
+        for (int i = 0; i < m; ++i) {
+            out_ids[i] = cands[i].id;
+            double e = exp((double(cands[i].v) - vmax) * inv_t);
+            out_probs[i] = e;
+            sum_e += e;
+        }
+        double denom = got_full_sum ? max(full_sum_val, 1e-30) : max(sum_e, 1e-30);
+        for (int i = 0; i < m; ++i) out_probs[i] /= denom;
+
+        if (min_p > 0.f && min_p <= 1.f) {
+            double thr = out_probs[0] * double(min_p);
+            int w = 0;
+            for (int i = 0; i < m; ++i) {
+                if (i == 0 || out_probs[i] >= thr) {
+                    out_ids[w] = out_ids[i];
+                    out_probs[w] = out_probs[i];
+                    ++w;
+                }
+            }
+            out_ids.resize(w);
+            out_probs.resize(w);
+            m = w;
+        }
+        if (top_p > 0.f && top_p < 1.f) {
+            double csum = 0.0;
+            int cut = m;
+            for (int i = 0; i < m; ++i) {
+                csum += out_probs[i];
+                if (csum >= double(top_p)) { cut = i + 1; break; }
+            }
+            cut = max(1, min(cut, m));
+            out_ids.resize(cut);
+            out_probs.resize(cut);
+            m = cut;
+        }
+        double s = 0.0;
+        for (int i = 0; i < m; ++i) s += out_probs[i];
+        if (s > 0.0) {
+            for (int i = 0; i < m; ++i) out_probs[i] /= s;
+        } else {
+            std::fill(out_probs.begin(), out_probs.end(), 0.0);
+            out_probs[0] = 1.0;
+        }
+    }
+
+    int tree_round(int anchor_tok, int max_nodes, int max_depth,
+                   float temp, int top_k, float top_p, float min_p,
+                   uint64_t seed_lo, uint64_t seed_hi,
+                   const int *eos_ids, int n_eos, int max_emit,
+                   int *out_tokens, int *out_n_tokens, int *out_accepted, int *out_rows) {
+        if (!cfg.has_draft) throw runtime_error("Draft model not loaded");
+        if (max_emit < 1) throw runtime_error("Invalid max_emit");
+        max_nodes = (max_nodes <= 4) ? 4 : ((max_nodes <= 8) ? 8 : 16);
+        int n_prop = min(MAX_DRAFT, min(max_depth, max_nodes - 1));
+        if (n_prop < 1) n_prop = 1;
+        if (pos + max_nodes > ctx) {
+            int fit = ctx - pos;
+            if (fit >= 8) max_nodes = 8;
+            else if (fit >= 4) max_nodes = 4;
+            else throw runtime_error("Context limit exceeded in tree_round");
+            n_prop = min(n_prop, max_nodes - 1);
+        }
+
+        const bool sampled = (temp > 0.f && top_k != 1);
+        const bool use_gpu_filter = sampled && ((top_k > 0 && top_k <= 256) || (min_p > 0.f && min_p <= 1.f));
+        const int need_full_sum = (top_k <= 0 && top_p < 1.f) ? 1 : 0;
+        uint64_t t_rng = seed_lo ? seed_lo : 0x9e3779b97f4a7c15ULL;
+        uint64_t d_rng = seed_hi ? seed_hi : (t_rng ^ 0x85ebca6bc2b2ae35ULL);
+
+        // 1. N-gram lookup (< 2 us!)
+        int ng_chain[6] = {};
+        int ng_order = 0;
+        int ng_len = ngram_lookup(anchor_tok, ng_chain, min(6, max_depth), ng_order);
+        last_ngram_len = ng_len;
+        if (ng_len >= 3 && max_nodes < 16 && pos + 16 <= ctx && max_emit >= 8) {
+            max_nodes = 16;
+            max_depth = min(MAX_DRAFT, max_emit - 1);
+            n_prop = min(MAX_DRAFT, min(max_depth, 15));
+        }
+
+        // 2. DFlash2 propose (captured graph g_propose[B])
+        int B = n_prop + 1;
+        {
+            int ptoks[MAX_VERIFY];
+            ptoks[0] = anchor_tok;
+            for (int i = 1; i < B; ++i) ptoks[i] = cfg.d_mask_tok;
+            stage_tokens_and_pos(ptoks, B, pos, &anchor_tok);
+            bool can_graph = (B == 4 || B == 8 || B == 16);
+            launch_or_capture(g_propose[B], can_graph, [&] { emit_draft_propose(B); });
+            CU(cudaMemcpyAsync(h_cand_ids, d_cand_ids, size_t(n_prop) * 16 * sizeof(int), cudaMemcpyDeviceToHost, stream));
+            CU(cudaMemcpyAsync(h_scores, d_scores, size_t(n_prop) * 16 * 16 * sizeof(float), cudaMemcpyDeviceToHost, stream));
+            sync_stream();
+        }
+
+        // 3. EAGLE-2 Expected-Length Hybrid N-gram Tree Builder (C++, < 15 us!)
+        int t_toks[16] = {};
+        int t_depths[16] = {};
+        uint16_t t_masks[16] = {};
+        int t_pred[16] = {};
+        double reach_p[16] = {};
+        double rem_mass[16] = {};
+        bool is_ng_only[16] = {};
+        int child_cnt[16] = {};
+        int child_slots[16][4] = {};
+        int child_toks[16][4] = {};
+        bool has_q[16] = {};
+        int q_ids[16][16] = {};
+        double q_probs[16][16] = {};
+        int ord_list[16][16] = {};
+        double ord_a[16][16] = {};
+        int ord_len[16] = {};
+        int next_ord[16] = {};
+
+        t_toks[0] = anchor_tok;
+        t_depths[0] = 0;
+        t_masks[0] = 1u;
+        t_pred[0] = 0;
+        reach_p[0] = 1.0;
+        rem_mass[0] = 1.0;
+        is_ng_only[0] = false;
+        int n_nodes = 1;
+
+        auto ensure_node_q = [&](int u) {
+            if (has_q[u] || is_ng_only[u]) return;
+            int r = t_depths[u];
+            if (r >= n_prop) return;
+            const int *cr = h_cand_ids + r * 16;
+            const float *sc = h_scores + (r * 16 + t_pred[u]) * 16;
+            double smax = double(sc[0]);
+            for (int k = 1; k < 16; ++k) if (double(sc[k]) > smax) smax = double(sc[k]);
+
+            // Softmax for ranking / expected-length prior (always calibrated!)
+            double q_rank[16], rs = 0.0;
+            double r_temp = sampled ? double(max(temp, 1e-6f)) : 1.0;
+            for (int k = 0; k < 16; ++k) {
+                q_rank[k] = exp((double(sc[k]) - smax) / r_temp);
+                rs += q_rank[k];
+            }
+            for (int k = 0; k < 16; ++k) q_rank[k] /= max(rs, 1e-30);
+
+            int first_k = 0;
+            if (!sampled) {
+                double best_s = double(sc[0]);
+                for (int k = 1; k < 16; ++k) {
+                    if (double(sc[k]) > best_s) { best_s = double(sc[k]); first_k = k; }
+                }
+                for (int k = 0; k < 16; ++k) {
+                    q_ids[u][k] = cr[k];
+                    q_probs[u][k] = (k == first_k) ? 1.0 : 0.0;
+                }
+            } else {
+                for (int k = 0; k < 16; ++k) {
+                    q_ids[u][k] = cr[k];
+                    q_probs[u][k] = q_rank[k];
+                }
+                // Deterministic candidate-ID ascending draw
+                int id_ord[16];
+                for (int k = 0; k < 16; ++k) id_ord[k] = k;
+                std::sort(id_ord, id_ord + 16, [&](int a, int b) {
+                    return (cr[a] != cr[b]) ? (cr[a] < cr[b]) : (a < b);
+                });
+                double ud = rng_u01(d_rng);
+                double acc = 0.0;
+                first_k = id_ord[15];
+                for (int i = 0; i < 16; ++i) {
+                    int k = id_ord[i];
+                    acc += q_probs[u][k];
+                    if (ud < acc) { first_k = k; break; }
+                }
+            }
+
+            // Order: [first_k] then remaining distinct tokens by descending q_rank
+            int rest[16], n_rest = 0;
+            for (int k = 0; k < 16; ++k) if (k != first_k) rest[n_rest++] = k;
+            std::stable_sort(rest, rest + n_rest, [&](int a, int b) { return q_rank[a] > q_rank[b]; });
+            int ol = 0;
+            auto push_uniq = [&](int k) {
+                int tid = cr[k];
+                for (int j = 0; j < ol; ++j) if (cr[ord_list[u][j]] == tid) return;
+                ord_list[u][ol] = k;
+                double ak = pow(max(q_rank[k], 1e-6), sampled ? 0.85 : 1.0);
+                ord_a[u][ol] = min(0.99, max(0.05, ak));
+                ++ol;
+            };
+            push_uniq(first_k);
+            for (int i = 0; i < n_rest; ++i) push_uniq(rest[i]);
+            ord_len[u] = ol;
+            next_ord[u] = 0;
+            has_q[u] = true;
+        };
+
+        struct CandEdge {
+            double prio;
+            int parent;
+            int tok_id;
+            int cand_k;      // -1 for N-gram-only
+            int ng_pos;      // >= 0 if along N-gram chain
+            bool is_first;   // true iff DFlash2 first child of parent
+            bool is_ng_only;
+        };
+        CandEdge heap[64];
+        int hlen = 0;
+        auto hpush = [&](const CandEdge &e) {
+            if (hlen < 64) heap[hlen++] = e;
+        };
+        auto hpop = [&]() -> CandEdge {
+            int bi = 0;
+            for (int i = 1; i < hlen; ++i) if (heap[i].prio > heap[bi].prio) bi = i;
+            CandEdge e = heap[bi];
+            heap[bi] = heap[--hlen];
+            return e;
+        };
+        auto has_child_tok = [&](int u, int tid) -> bool {
+            for (int j = 0; j < child_cnt[u]; ++j) if (child_toks[u][j] == tid) return true;
+            return false;
+        };
+
+        double a_ng = (ng_order >= 4) ? 0.72 : 0.55;
+        ensure_node_q(0);
+        if (has_q[0] && ord_len[0] > 0) {
+            int k0 = ord_list[0][0];
+            int t0 = q_ids[0][k0];
+            bool ng_hit0 = (ng_len >= 1 && ng_chain[0] == t0);
+            // Guarantee root's DFlash2 first child ALWAYS lands at children_of[0][0]!
+            hpush({10.0, 0, t0, k0, ng_hit0 ? 0 : -1, true, false});
+            next_ord[0] = 1;
+            if (ng_len >= 2 && !ng_hit0) {
+                hpush({a_ng, 0, ng_chain[0], -1, 0, false, true});
+            }
+        }
+
+        while (hlen > 0 && n_nodes < max_nodes) {
+            CandEdge e = hpop();
+            int u = e.parent;
+            if (child_cnt[u] >= 4 || has_child_tok(u, e.tok_id)) continue;
+            if (t_depths[u] + 1 > max_depth) continue;
+            // Safety: DFlash2 node MUST have its first child at slot 0 before any sibling/N-gram!
+            if (child_cnt[u] == 0 && !is_ng_only[u] && !e.is_ng_only && !e.is_first) continue;
+
+            int slot = n_nodes++;
+            t_toks[slot] = e.tok_id;
+            t_depths[slot] = t_depths[u] + 1;
+            t_masks[slot] = uint16_t(t_masks[u] | (1u << slot));
+            t_pred[slot] = e.cand_k;
+            is_ng_only[slot] = e.is_ng_only;
+            child_slots[u][child_cnt[u]] = slot;
+            child_toks[u][child_cnt[u]] = e.tok_id;
+            child_cnt[u]++;
+
+            double a_edge = e.is_ng_only ? a_ng : (e.is_first ? (has_q[u] ? ord_a[u][0] : 0.5) : max(0.05, min(0.95, e.prio / max(reach_p[u] * rem_mass[u], 1e-6))));
+            if (e.is_first) {
+                reach_p[slot] = reach_p[u] * a_edge;
+                rem_mass[u] = max(0.0, 1.0 - a_edge);
+            } else if (!e.is_ng_only) {
+                reach_p[slot] = reach_p[u] * rem_mass[u] * a_edge;
+                rem_mass[u] = max(0.0, rem_mass[u] * (1.0 - a_edge));
+            } else {
+                reach_p[slot] = reach_p[u] * a_ng;
+            }
+            rem_mass[slot] = 1.0;
+
+            // Schedule next sibling of DFlash2 parent u
+            if (!is_ng_only[u] && has_q[u] && child_cnt[u] < 4 && next_ord[u] < ord_len[u]) {
+                int oi = next_ord[u]++;
+                int ks = ord_list[u][oi];
+                double sib_p = reach_p[u] * rem_mass[u] * ord_a[u][oi];
+                if (sib_p >= 0.035) {
+                    hpush({sib_p, u, q_ids[u][ks], ks, -1, false, false});
+                }
+            }
+
+            // Schedule next N-gram continuation if this node tracks an active N-gram prefix
+            if (e.ng_pos >= 0 && e.ng_pos + 1 < ng_len && t_depths[slot] < max_depth) {
+                int nt_id = ng_chain[e.ng_pos + 1];
+                double ng_p = reach_p[slot] * a_ng;
+                if (e.is_ng_only) {
+                    hpush({ng_p, slot, nt_id, -1, e.ng_pos + 1, false, true});
+                } else {
+                    // For DFlash2 node, check its own DFlash2 first child first!
+                    ensure_node_q(slot);
+                    if (has_q[slot] && ord_len[slot] > 0) {
+                        int k0 = ord_list[slot][0];
+                        int t0 = q_ids[slot][k0];
+                        bool match = (t0 == nt_id);
+                        double boost = match ? 1.25 : 1.0;
+                        hpush({reach_p[slot] * ord_a[slot][0] * boost + (e.is_first ? 0.15 : 0.0),
+                               slot, t0, k0, match ? (e.ng_pos + 1) : -1, true, false});
+                        next_ord[slot] = 1;
+                        if (!match && ng_p >= 0.035) {
+                            hpush({ng_p, slot, nt_id, -1, e.ng_pos + 1, false, true});
+                        }
+                    } else {
+                        hpush({ng_p, slot, nt_id, -1, e.ng_pos + 1, false, true});
+                    }
+                    continue;
+                }
+            }
+
+            // Schedule first DFlash2 child of newly created DFlash2 node
+            if (!e.is_ng_only && t_depths[slot] < max_depth) {
+                ensure_node_q(slot);
+                if (has_q[slot] && ord_len[slot] > 0) {
+                    int k0 = ord_list[slot][0];
+                    double c_prio = reach_p[slot] * max(ord_a[slot][0], 0.15) + ((e.is_first && reach_p[slot] >= 0.25) ? 0.15 : 0.0);
+                    hpush({c_prio, slot, q_ids[slot][k0], k0, -1, true, false});
+                    next_ord[slot] = 1;
+                }
+            }
+        }
+
+        // Pad to captured graph size {4, 8, 16}
+        int rows = (n_nodes <= 4) ? 4 : ((n_nodes <= 8) ? 8 : 16);
+        int pad_tok = (n_nodes > 1) ? t_toks[1] : anchor_tok;
+        while (n_nodes < rows) {
+            t_toks[n_nodes] = pad_tok;
+            t_depths[n_nodes] = 1;
+            t_masks[n_nodes] = uint16_t(1u | (1u << n_nodes));
+            ++n_nodes;
+        }
+
+        // 4. Arm TreeState + run Verify (+ GPU sample filter with ZERO intermediate sync!)
+        set_tree(rows, t_depths, t_masks, (use_gpu_filter && sampled) ? 1 : 0);
+        tree_rows = rows;
+        tree_pending = false;
+        tree_v2_pending = true;
+        for (int i = 0; i < rows; ++i) last_batch_toks[i] = t_toks[i];
+        stage_tokens_and_pos(t_toks, rows, pos);
+        tree_arm = false;
+        tree_v2_arm = false;
+        tree_pick = -1;
+
+        if (!sampled) {
+            defer_best = false;
+            launch_or_capture(g_tree_v2_greedy[rows], true, [&] { emit_target_forward(rows, true, false); });
+            CU(cudaMemcpyAsync(h_best, row_best, size_t(rows) * sizeof(int), cudaMemcpyDeviceToHost, stream));
+            sync_stream();
+        } else {
+            defer_best = false;
+            launch_or_capture(g_tree_v2[rows], true, [&] { emit_target_forward(rows, true, true); });
+            if (use_gpu_filter) {
+                sample_filter_async(rows, temp, top_k, min_p, need_full_sum);
+                sync_stream();
+            } else {
+                sync_stream();
+            }
+        }
+
+        // 5. Walk verified tree along accepted path (100% lossless!)
+        auto is_eos = [&](int tid) -> bool {
+            for (int i = 0; i < n_eos; ++i) if (eos_ids[i] == tid) return true;
+            return false;
+        };
+        int n_out = 0, round_accepted = 0;
+        int path_slots[16] = {};
+        int path_len = 1;
+        path_slots[0] = 0;
+        int cur = 0;
+
+        vector<int> p_ids;
+        vector<double> p_probs, res;
+        auto sample_from = [&](const vector<int> &ids, const vector<double> &probs) -> int {
+            double u = rng_u01(t_rng);
+            double acc = 0.0;
+            for (size_t i = 0; i < ids.size(); ++i) {
+                acc += probs[i];
+                if (u < acc) return ids[i];
+            }
+            return ids.back();
+        };
+        auto find_prob = [](const vector<int> &ids, const vector<double> &probs, int tid) -> double {
+            for (size_t i = 0; i < ids.size(); ++i) if (ids[i] == tid) return probs[i];
+            return 0.0;
+        };
+
+        while (true) {
+            int nch = child_cnt[cur];
+            if (!sampled) {
+                int tgt = h_best[cur];
+                int matched = -1;
+                for (int j = 0; j < nch; ++j) {
+                    if (child_toks[cur][j] == tgt) { matched = child_slots[cur][j]; break; }
+                }
+                out_tokens[n_out++] = tgt;
+                if (is_eos(tgt) || n_out >= max_emit) break;
+                if (matched >= 0) {
+                    ++round_accepted;
+                    path_slots[path_len++] = matched;
+                    cur = matched;
+                    continue;
+                }
+                break;
+            } else {
+                cpp_filtered_dist(cur, use_gpu_filter, temp, top_k, top_p, min_p, need_full_sum, p_ids, p_probs);
+                if (nch == 0) {
+                    out_tokens[n_out++] = sample_from(p_ids, p_probs);
+                    break;
+                }
+                int c0_slot = child_slots[cur][0];
+                int x0 = child_toks[cur][0];
+                int sib_start = 0;
+                double rs = 0.0;
+
+                if (!is_ng_only[c0_slot] && has_q[cur]) {
+                    // Exact Leviathan acceptance on DFlash2 first child x0
+                    double p_x0 = find_prob(p_ids, p_probs, x0);
+                    double q_x0 = 0.0;
+                    for (int k = 0; k < 16; ++k) if (q_ids[cur][k] == x0) { q_x0 = q_probs[cur][k]; break; }
+                    if (p_x0 > 0.0 && (p_x0 >= q_x0 || rng_u01(t_rng) * q_x0 < p_x0)) {
+                        out_tokens[n_out++] = x0;
+                        if (is_eos(x0) || n_out >= max_emit) break;
+                        ++round_accepted;
+                        path_slots[path_len++] = c0_slot;
+                        cur = c0_slot;
+                        continue;
+                    }
+                    // Exact residual r = max(0, p - q_cur)
+                    res.resize(p_probs.size());
+                    for (size_t i = 0; i < p_ids.size(); ++i) {
+                        double qv = 0.0;
+                        for (int k = 0; k < 16; ++k) if (q_ids[cur][k] == p_ids[i]) { qv = q_probs[cur][k]; break; }
+                        double rv = max(0.0, p_probs[i] - qv);
+                        res[i] = rv;
+                        rs += rv;
+                    }
+                    if (rs <= 1e-12) {
+                        res = p_probs;
+                        rs = 1.0;
+                    }
+                    sib_start = 1;
+                } else {
+                    // Pure N-gram children: exact without-replacement directly against p!
+                    res = p_probs;
+                    rs = 1.0;
+                    sib_start = 0;
+                }
+
+                // Exact without-replacement verification on sibling / N-gram branches
+                int picked_slot = -1, picked_tok = -1;
+                for (int j = sib_start; j < nch; ++j) {
+                    int cs = child_slots[cur][j];
+                    int xs = child_toks[cur][j];
+                    int idx_s = -1;
+                    for (size_t i = 0; i < p_ids.size(); ++i) if (p_ids[i] == xs) { idx_s = int(i); break; }
+                    if (idx_s < 0 || rs <= 1e-12) continue;
+                    double rk = res[idx_s];
+                    if (rk <= 0.0) continue;
+                    if (rng_u01(t_rng) * rs < rk) {
+                        picked_slot = cs;
+                        picked_tok = xs;
+                        break;
+                    }
+                    rs -= rk;
+                    res[idx_s] = 0.0;
+                }
+                if (picked_slot >= 0) {
+                    out_tokens[n_out++] = picked_tok;
+                    if (is_eos(picked_tok) || n_out >= max_emit) break;
+                    ++round_accepted;
+                    path_slots[path_len++] = picked_slot;
+                    cur = picked_slot;
+                    continue;
+                }
+                if (rs > 1e-12) {
+                    for (double &rv : res) rv /= rs;
+                    out_tokens[n_out++] = sample_from(p_ids, res);
+                } else {
+                    out_tokens[n_out++] = sample_from(p_ids, p_probs);
+                }
+                break;
+            }
+        }
+
+        // 6. Async KV compaction + captured g_commit[path_len] (ZERO wait before returning!)
+        commit_path(path_len, path_slots);
+        *out_n_tokens = n_out;
+        *out_accepted = round_accepted;
+        *out_rows = rows;
+        return 0;
+    }
 };
 
 // ============================================================================
@@ -2056,6 +3034,34 @@ static thread_local string g_last_err;
 
 API int ms_abi() { return 1; }
 API int ms_max_draft() { return MAX_DRAFT; }
+API int ms_set_tp_rank(Engine *p, int rank, int world_size, int dev0, int dev1, int allow_p2p) {
+    TRY(
+        if (!p || p->initialized) throw runtime_error("Call ms_set_tp_rank before ms_init");
+        if (world_size <= 1) {
+            p->tp2.release(); p->tp_rank = 0; p->tp_world = 1; return 0;
+        }
+        if (world_size != 2 || (rank != 0 && rank != 1))
+            throw runtime_error("Only TP world_size=2 rank in {0,1} supported");
+        if (!p->tp2.init(dev0, dev1, allow_p2p != 0))
+            throw runtime_error("Failed to initialize TP=2 mailbox");
+        p->tp_rank = rank;
+        p->tp_world = 2;
+        return 2;
+    )
+}
+API int ms_tp_config(int dev0, int dev1, int allow_p2p, double *peer_gbps_out) {
+    TRY(
+        static muse_tp::MuseTp2Config g_tp2;
+        if (dev0 < 0 || dev1 < 0 || dev0 == dev1) {
+            g_tp2.release();
+            if (peer_gbps_out) *peer_gbps_out = 0.0;
+            return 0;
+        }
+        bool ok = g_tp2.init(dev0, dev1, allow_p2p != 0);
+        if (peer_gbps_out) *peer_gbps_out = g_tp2.peer_gbps;
+        return ok ? 2 : 0;
+    )
+}
 API int ms_max_batch() { return 64; } // legacy clients
 API int ms_dense_batch(Engine *p) { return p && !p->spilled_layers ? p->batch_rows : 64; }
 API int ms_has_tc(Engine *p) { return p ? p->has_tc : 0; }
@@ -2129,7 +3135,28 @@ API int ms_batch(Engine *p, const int *toks, int n, int verify, int *best, float
     TRY(p->run_batch(toks, n, verify, best, logits); return 0;)
 }
 
+API int ms_spec_step_greedy(Engine *p, const int *toks, int n, int *out_best) {
+    TRY(p->run_greedy_verify(toks, n, out_best); return 0;)
+}
+
 API int ms_commit(Engine *p, int n) { TRY(p->commit(n); return 0;) }
+API int ms_commit_async(Engine *p, int n) { TRY(p->commit(n); return 0;) }
+API int ms_set_tree(Engine *p, int n_nodes, const int *depths, const uint16_t *masks, int defer_best) {
+    TRY(p->set_tree(n_nodes, depths, masks, defer_best); return 0;)
+}
+API int ms_commit_path(Engine *p, int path_len, const int *path_slots) {
+    TRY(p->commit_path(path_len, path_slots); return 0;)
+}
+API int ms_tree_round(Engine *p, int anchor_tok, int max_nodes, int max_depth,
+                      float temp, int top_k, float top_p, float min_p,
+                      uint64_t seed_lo, uint64_t seed_hi,
+                      const int *eos_ids, int n_eos, int max_emit,
+                      int *out_tokens, int *out_n_tokens, int *out_accepted, int *out_rows) {
+    TRY(return p->tree_round(anchor_tok, max_nodes, max_depth, temp, top_k, top_p, min_p,
+                             seed_lo, seed_hi, eos_ids, n_eos, max_emit,
+                             out_tokens, out_n_tokens, out_accepted, out_rows);)
+}
+API int ms_last_ngram_len(Engine *p) { return p ? p->last_ngram_len : 0; }
 
 API int ms_propose(Engine *p, int anchor, int n_draft, int *cands, float *scores) {
     TRY(p->propose(anchor, n_draft, cands, scores); return n_draft;)
@@ -2193,6 +3220,69 @@ API int ms_info(Engine *p, int64_t *out6) {
 // Verification & Unit-Test Probes (compiled only with -DWIZZA_MUSE_TEST)
 // ============================================================================
 #ifdef WIZZA_MUSE_TEST
+API int ms_draft_swa_probe(Engine *p, int B, int pos0, float *max_err_out) {
+    TRY(
+        if (!p || !p->cfg.has_draft || B < 2 || B > 16 || pos0 < 0) return -1;
+        const int n_head_kv = p->cfg.d_head_kv;
+        const int n_head = p->cfg.d_head;
+        const float kq_scale = 1.f / sqrtf(float(p->cfg.head_dim));
+        // Seed deterministic Q and draft KV ring + noise KV (safe before first prompt!)
+        int fill = min(pos0, p->draft_ring);
+        vector<float> hq(size_t(B) * P, 0.f);
+        for (int t = 0; t < B; ++t)
+            for (int c = 0; c < n_head * 128; ++c)
+                hq[size_t(t) * P + c] = float(((t * 131 + c * 17) % 199) - 99) * 0.01f;
+        CU(cudaMemcpyAsync(p->q_buf, hq.data(), hq.size() * sizeof(float), cudaMemcpyHostToDevice, p->stream));
+        if (fill > 0) {
+            vector<half> hkv(size_t(fill) * n_head_kv * 128);
+            for (size_t i = 0; i < hkv.size(); ++i)
+                hkv[i] = __float2half(float((int((i * 37 + 13) % 251) - 125)) * 0.008f);
+            CU(cudaMemcpyAsync(p->dk_cache[0], hkv.data(), hkv.size() * sizeof(half), cudaMemcpyHostToDevice, p->stream));
+            CU(cudaMemcpyAsync(p->dv_cache[0], hkv.data(), hkv.size() * sizeof(half), cudaMemcpyHostToDevice, p->stream));
+        }
+        vector<half> hn(size_t(B) * n_head_kv * 128);
+        for (size_t i = 0; i < hn.size(); ++i)
+            hn[i] = __float2half(float((int((i * 71 + 7) % 241) - 120)) * 0.009f);
+        CU(cudaMemcpyAsync(p->dk_noise, hn.data(), hn.size() * sizeof(half), cudaMemcpyHostToDevice, p->stream));
+        CU(cudaMemcpyAsync(p->dv_noise, hn.data(), hn.size() * sizeof(half), cudaMemcpyHostToDevice, p->stream));
+        CU(cudaMemcpyAsync(p->d_pos, &pos0, sizeof(int), cudaMemcpyHostToDevice, p->stream));
+
+        draft_noncausal_swa_attn_quant<<<dim3(n_head_kv, B), 128, 0, p->stream>>>(
+            p->q_buf, p->dk_cache[0], p->dv_cache[0], p->dk_noise, p->dv_noise,
+            p->d_conv_buf, p->act_q, p->d_pos, B, n_head_kv, p->cfg.d_swa, p->draft_ring, kq_scale, 1);
+        vector<float> ref(size_t(B) * n_head * 128);
+        CU(cudaMemcpy2DAsync(ref.data(), n_head * 128 * sizeof(float), p->d_conv_buf, P * sizeof(float),
+                             n_head * 128 * sizeof(float), B, cudaMemcpyDeviceToHost, p->stream));
+        CU(cudaStreamSynchronize(p->stream));
+
+        constexpr int D_SPLITS = 8;
+        draft_noncausal_swa_attn_split<<<dim3(D_SPLITS, n_head_kv, (B + 7) / 8), 256, 0, p->stream>>>(
+            p->q_buf, p->dk_cache[0], p->dv_cache[0], p->dk_noise, p->dv_noise,
+            p->o_buf, p->split_m, p->split_l, p->d_pos, B, n_head_kv, D_SPLITS,
+            p->cfg.d_swa, p->draft_ring, kq_scale);
+        draft_swa_reduce_quant<<<dim3(n_head, B), 128, 0, p->stream>>>(
+            p->o_buf, p->split_m, p->split_l, p->d_conv_buf, p->act_q, n_head, D_SPLITS, 1);
+        vector<float> got(size_t(B) * n_head * 128);
+        CU(cudaMemcpy2DAsync(got.data(), n_head * 128 * sizeof(float), p->d_conv_buf, P * sizeof(float),
+                             n_head * 128 * sizeof(float), B, cudaMemcpyDeviceToHost, p->stream));
+        CU(cudaStreamSynchronize(p->stream));
+
+        float me = 0.f;
+        for (size_t i = 0; i < ref.size(); ++i) me = max(me, fabsf(ref[i] - got[i]));
+        if (max_err_out) *max_err_out = me;
+        CU(cudaMemsetAsync(p->d_pos, 0, 2 * sizeof(int), p->stream));
+        CU(cudaStreamSynchronize(p->stream));
+        return p->d_sel_in_vram ? 1 : 0;
+    )
+}
+
+API int ms_tp2_loopback_probe(int T, int cols, float *max_err_out) {
+    TRY(return muse_tp::run_tp2_loopback_probe(T, cols, max_err_out);)
+}
+
+API int ms_tp2_layer_probe(int T, int n_embd, int n_ff, int n_head, int n_head_kv, int head_dim, float *max_err_out) {
+    TRY(return muse_tp::run_tp2_layer_probe(T, n_embd, n_ff, n_head, n_head_kv, head_dim, max_err_out);)
+}
 
 __global__ void probe_decode_blocks(int ty, int bytes, const byte_t *src, float *out) {
     int j = blockIdx.x, i = threadIdx.x, bw = block_width_of(ty);
@@ -2229,10 +3319,54 @@ API int ms_reference_mm(int ty, int n, int m, const void *w_data, int bytes, con
 }
 
 // Tests BOTH striped fast-path (when eligible) and unstriped DP4A/FP path across `rows` (1..16)!
+__global__ void fp8_cvt_probe_k(const float *in4, uint8_t *out4) {
+    uint32_t pk = pf8_pack4(in4[0], in4[1], in4[2], in4[3]);
+    reinterpret_cast<uint32_t *>(out4)[0] = pk;
+}
+
+API int ms_fp8_cvt_probe(const float *in4, uint8_t *out4) {
+    TRY(
+        Engine e;
+        float *di = e.galloc<float>(4);
+        uint8_t *do4 = e.galloc<uint8_t>(4);
+        CU(cudaMemcpy(di, in4, 16, cudaMemcpyHostToDevice));
+        fp8_cvt_probe_k<<<1, 1>>>(di, do4);
+        CU(cudaMemcpy(out4, do4, 4, cudaMemcpyDeviceToHost));
+        return 0;
+    )
+}
+
+API int ms_probe_fp8_mm(int mode, int ty, int n, int m, int rows, const void *w_data, int bytes,
+                        const float *x, float *y) {
+    TRY(
+        if ((rows != 32 && rows != 64 && rows != 128) || n > P || m > P)
+            throw runtime_error("Invalid FP8 probe shape");
+        Engine e;
+        CU(cudaStreamCreate(&e.stream));
+        byte_t *scratch = e.galloc<byte_t>(8ULL << 20);
+        RawTensor rt{"p.weight", ty, n, m, static_cast<const byte_t *>(w_data), size_t(bytes)};
+        W w = e.upload_weight(rt, true, scratch, 8ULL << 20);
+        float *gx = e.galloc<float>(size_t(rows + PAD_ROWS) * P, 0);
+        float *gy = e.galloc<float>(size_t(rows) * P, 0);
+        Act *ga = e.galloc<Act>(size_t(Q_STRIDE) * ACT_T_STRIDE, 0);
+        uint8_t *gfp8 = e.galloc<uint8_t>(size_t(rows) * n, 0);
+        float *gsc = e.galloc<float>(rows, 0);
+        for (int r = 0; r < rows; ++r)
+            CU(cudaMemcpy(gx + size_t(r) * P, x + size_t(r) * n, size_t(n) * sizeof(float), cudaMemcpyHostToDevice));
+        quant_rows<<<dim3((n + 255) / 256, 1, rows), 256, 0, e.stream>>>(gx, ga, n, P);
+        act_q_to_fp8_prefill<<<rows, 256, 0, e.stream>>>(ga, gfp8, gsc, n, 0);
+        dispatch_fp8_mm(w, gfp8, gsc, gy, P, rows, 0, e.stream, mode == 2);
+        CU(cudaStreamSynchronize(e.stream));
+        for (int r = 0; r < rows; ++r)
+            CU(cudaMemcpy(y + size_t(r) * m, gy + size_t(r) * P, size_t(m) * sizeof(float), cudaMemcpyDeviceToHost));
+        return w.striped ? 1 : 0;
+    )
+}
+
 API int ms_probe_mm(int ty, int n, int m, int rows, const void *w_data, int bytes,
                     const float *x, float *y) {
     TRY(
-        if (rows < 1 || rows > 16 || n > P || m > P) throw runtime_error("Invalid probe shape");
+        if (rows < 1 || rows > MAX_BATCH || n > P || m > P) throw runtime_error("Invalid probe shape");
         Engine e;
         CU(cudaStreamCreate(&e.stream));
         byte_t *scratch = e.galloc<byte_t>(8ULL << 20);
@@ -2246,7 +3380,7 @@ API int ms_probe_mm(int ty, int n, int m, int rows, const void *w_data, int byte
         if (!is_fp_type(ty)) {
             quant_rows<<<dim3((n + 255) / 256, 1, rows), 256, 0, e.stream>>>(gx, ga, n, P);
         }
-        dispatch_mm(w, gx, ga, gy, P, rows, 0, e.stream);
+        dispatch_mm(w, gx, ga, gy, P, rows, 0, e.stream, P, true);
         CU(cudaStreamSynchronize(e.stream));
         for (int r = 0; r < rows; ++r)
             CU(cudaMemcpy(y + size_t(r) * m, gy + size_t(r) * P, size_t(m) * sizeof(float), cudaMemcpyDeviceToHost));
@@ -2273,7 +3407,7 @@ API int ms_top16_probe(int vocab, int rows, const float *logits, int *out_ids, f
 }
 
 API int ms_profile_ops(Engine *p, int rows, float *out8_ms) {
-    if(!p || !out8_ms || rows<1 || rows>MAX_VERIFY) return -1;
+    if(!p || !out8_ms || rows<1 || rows>p->batch_rows) return -1;
     TRY(
         // Times [qkvg, attn, wo, ffn_gu, swiglu, ffn_down, output_w, full_step] in ms (layer 4 = typical IQ2_XS layer!)
         cudaEvent_t ev[9];
@@ -2281,32 +3415,62 @@ API int ms_profile_ops(Engine *p, int rows, float *out8_ms) {
         const int il = min(4, p->cfg.n_layer - 1);
         const auto &L = p->layers[il];
         const float kq_scale = 1.f / sqrtf(float(p->cfg.head_dim));
-        int toks[MAX_VERIFY];
+        const bool do_head = (rows <= MAX_VERIFY);
+        vector<int> toks(rows);
         for (int i = 0; i < rows; ++i) toks[i] = 100 + i;
-        p->stage_tokens_and_pos(toks, rows, max(0, p->pos));
+        p->stage_tokens_and_pos(toks.data(), rows, max(0, p->pos));
         // Warmup 1 pass
-        p->emit_target_forward(rows, true);
+        p->emit_target_forward(rows, do_head);
         CU(cudaStreamSynchronize(p->stream));
 
-        const int ITERS = 10;
+        const int ITERS = (rows >= 64) ? 6 : 10;
         float acc[8] = {};
+        const bool use_pf8 = (p->has_fp8 && p->pf_fp8_mode > 0 && !do_head &&
+                              (rows == 32 || rows == 64 || rows == 128));
+        const bool f16_acc = (p->pf_fp8_mode == 2);
+        uint8_t *fp8_buf = use_pf8 ? reinterpret_cast<uint8_t *>(p->split_out) : nullptr;
+        float *fp8_sc = use_pf8 ? (p->split_out + 1048576) : nullptr;
+
         for (int it = 0; it < ITERS; ++it) {
             CU(cudaEventRecord(ev[0], p->stream));
-            dispatch_qkvg(L.wq, L.wgate, L.wk, L.wv, p->norm_buf, p->act_q,
-                          p->q_buf, p->gate_buf, p->k_buf, p->v_buf,
-                          P, rows, 0, p->stream, p->aux, p->ev_main, p->ev_aux, p->has_tc != 0, p->splitk_buf);
+            if (use_pf8 && L.wq.striped && L.wgate.striped && L.wk.striped && L.wv.striped &&
+                L.wq.type == L.wgate.type && L.wq.type == L.wk.type &&
+                L.wq.n == L.wgate.n && L.wq.n == L.wk.n && L.wq.n == L.wv.n) {
+                act_q_to_fp8_prefill<<<rows, 256, 0, p->stream>>>(p->act_q, fp8_buf, fp8_sc, L.wq.n, 0);
+                dispatch_fp8_qkvg(L.wq, L.wgate, L.wk, L.wv, fp8_buf, fp8_sc,
+                                  p->q_buf, p->gate_buf, p->k_buf, p->v_buf,
+                                  P, rows, 0, p->stream, p->aux, p->ev_main, p->ev_aux, f16_acc);
+            } else {
+                dispatch_qkvg(L.wq, L.wgate, L.wk, L.wv, p->norm_buf, p->act_q,
+                              p->q_buf, p->gate_buf, p->k_buf, p->v_buf,
+                              P, rows, 0, p->stream, p->aux, p->ev_main, p->ev_aux, p->has_tc != 0, p->splitk_buf);
+            }
             CU(cudaEventRecord(ev[1], p->stream));
 
             int is_swa = p->cfg.swa_pattern[il];
             int use_q8 = (!is_swa && p->global_kv_q8) ? 1 : 0;
-            int n_splits = is_swa ? ATTN_SPLITS_SWA : ATTN_SPLITS_GLOBAL;
+            int n_splits = is_swa ? ATTN_SPLITS_SWA : ((rows == 1) ? 32 : ATTN_SPLITS_GLOBAL);
             qk_norm_rope_store_target<<<dim3(p->cfg.n_head + p->cfg.n_head_kv, rows), 32, 0, p->stream>>>(
                 p->q_buf, p->k_buf, p->v_buf, L.attn_q_norm, L.attn_k_norm,
                 p->k_cache[il], p->v_cache[il], p->k_pages_dev[il], p->v_pages_dev[il],
                 p->k_q8_pages_dev[il], p->v_q8_pages_dev[il], p->k_sc_pages_dev[il], p->v_sc_pages_dev[il],
                 p->d_pos, p->cfg.n_head, p->cfg.n_head_kv,
                 is_swa, is_swa ? p->swa_ring : 0, use_q8, p->cfg.freq_base, p->cfg.rms_eps);
-            if (rows >= 32 || (is_swa && rows >= 8)) {
+            if (p->has_sm80 && p->use_fa2 && rows >= 16 && !do_head) {
+                muse_fa2_gqa16_prefill<<<dim3((rows + 7) / 8, p->cfg.n_head_kv), 256, 0, p->stream>>>(
+                    p->q_buf, p->gate_buf, p->k_cache[il], p->v_cache[il], p->k_pages_dev[il], p->v_pages_dev[il],
+                    p->k_q8_pages_dev[il], p->v_q8_pages_dev[il], p->k_sc_pages_dev[il], p->v_sc_pages_dev[il],
+                    p->norm_buf, p->act_q, p->d_pos, rows, is_swa ? p->cfg.n_swa : 0, is_swa ? p->swa_ring : 0,
+                    use_q8, kq_scale, 0);
+            } else if (p->has_sm80 && p->use_fa2 && !is_swa && rows >= 4 && do_head) {
+                muse_fa2_gqa16_split<<<dim3(n_splits, p->cfg.n_head_kv, (rows + 7) / 8), 256, 0, p->stream>>>(
+                    p->q_buf, p->k_cache[il], p->v_cache[il], p->k_pages_dev[il], p->v_pages_dev[il],
+                    p->k_q8_pages_dev[il], p->v_q8_pages_dev[il], p->k_sc_pages_dev[il], p->v_sc_pages_dev[il],
+                    p->split_out, p->split_m, p->split_l,
+                    p->d_pos, rows, n_splits, 0, 0, use_q8, kq_scale);
+                gqa16_reduce_gate_quant<<<dim3(p->cfg.n_head, rows), 128, 0, p->stream>>>(
+                    p->split_out, p->split_m, p->split_l, p->gate_buf, p->norm_buf, p->act_q, n_splits, 0);
+            } else if (rows >= 32 || (is_swa && rows >= 8)) {
                 gqa16_flash_prefill<<<dim3((rows + 7) / 8, p->cfg.n_head_kv * 4, p->cfg.n_head_kv), 256, 0, p->stream>>>(
                     p->q_buf, p->gate_buf, p->k_cache[il], p->v_cache[il], p->k_pages_dev[il], p->v_pages_dev[il],
                     p->k_q8_pages_dev[il], p->v_q8_pages_dev[il], p->k_sc_pages_dev[il], p->v_sc_pages_dev[il],
@@ -2323,30 +3487,44 @@ API int ms_profile_ops(Engine *p, int rows, float *out8_ms) {
             }
             CU(cudaEventRecord(ev[2], p->stream));
 
-            dispatch_mm(L.wo, p->norm_buf, p->act_q, p->o_buf, P, rows, 0, p->stream);
+            if (use_pf8 && L.wo.striped) {
+                act_q_to_fp8_prefill<<<rows, 256, 0, p->stream>>>(p->act_q, fp8_buf, fp8_sc, L.wo.n, 0);
+                dispatch_fp8_mm(L.wo, fp8_buf, fp8_sc, p->o_buf, P, rows, 0, p->stream, f16_acc);
+            } else {
+                dispatch_mm(L.wo, p->norm_buf, p->act_q, p->o_buf, P, rows, 0, p->stream, P, p->has_tc != 0);
+            }
             fused_post_res_pre_quant<<<rows, 256, 0, p->stream>>>(
                 p->h_buf, p->o_buf, L.post_attn_norm, L.ffn_norm, p->norm_buf, p->act_q,
                 nullptr, -1, 0, p->cfg.n_embd, p->cfg.post_eps, p->cfg.rms_eps, 0);
             CU(cudaEventRecord(ev[3], p->stream));
 
-            dispatch_dual_mm(L.ffn_gate, L.ffn_up, p->norm_buf, p->act_q, p->gate_buf, p->up_buf, P, rows, 0,
-                             p->stream, p->aux, p->ev_main, p->ev_aux);
+            if (use_pf8 && L.ffn_gate.striped && L.ffn_up.striped && L.ffn_gate.type == L.ffn_up.type) {
+                act_q_to_fp8_prefill<<<rows, 256, 0, p->stream>>>(p->act_q, fp8_buf, fp8_sc, L.ffn_gate.n, 0);
+                dispatch_fp8_dual(L.ffn_gate, L.ffn_up, fp8_buf, fp8_sc, p->gate_buf, p->up_buf, P, rows, 0, p->stream, f16_acc);
+            } else {
+                dispatch_dual_mm(L.ffn_gate, L.ffn_up, p->norm_buf, p->act_q, p->gate_buf, p->up_buf, P, rows, 0,
+                                 p->stream, p->aux, p->ev_main, p->ev_aux, P, p->has_tc != 0);
+            }
             CU(cudaEventRecord(ev[4], p->stream));
 
             fused_swiglu_quant<<<dim3((p->cfg.n_ff + 255) / 256, 1, rows), 256, 0, p->stream>>>(
                 p->gate_buf, p->up_buf, p->norm_buf, p->act_q, p->cfg.n_ff, 0);
             CU(cudaEventRecord(ev[5], p->stream));
 
-            dispatch_mm(L.ffn_down, p->norm_buf, p->act_q, p->o_buf, P, rows, 0, p->stream);
+            if (use_pf8 && L.ffn_down.striped) {
+                act_q_to_fp8_prefill<<<rows, 256, 0, p->stream>>>(p->act_q, fp8_buf, fp8_sc, L.ffn_down.n, 0);
+                dispatch_fp8_mm(L.ffn_down, fp8_buf, fp8_sc, p->o_buf, P, rows, 0, p->stream, f16_acc);
+            } else {
+                dispatch_mm(L.ffn_down, p->norm_buf, p->act_q, p->o_buf, P, rows, 0, p->stream, P, p->has_tc != 0);
+            }
             fused_post_res_pre_quant<<<rows, 256, 0, p->stream>>>(
-                p->h_buf, p->o_buf, L.post_ffn_norm, p->output_norm, p->norm_buf, p->act_q,
+                p->h_buf, p->o_buf, L.post_ffn_norm, do_head ? p->output_norm : nullptr, p->norm_buf, p->act_q,
                 nullptr, -1, 0, p->cfg.n_embd, p->cfg.post_eps, p->cfg.rms_eps, 0);
             CU(cudaEventRecord(ev[6], p->stream));
 
-            dispatch_mm(p->output_w, p->norm_buf, p->act_q, p->logits_buf, p->cfg.n_vocab, rows, 0, p->stream);
-            logit_scale_softcap_max<<<dim3(256, rows), 256, 0, p->stream>>>(
-                p->logits_buf, p->cfg.n_vocab, p->cfg.logit_scale, p->cfg.softcap, p->part_max, p->part_best);
-            reduce_row_max<<<rows, 256, 0, p->stream>>>(p->part_max, p->part_best, p->row_max, p->row_best, 256);
+            if (do_head) {
+                p->emit_head(rows, p->fused_head[rows]);
+            }
             CU(cudaEventRecord(ev[7], p->stream));
             CU(cudaStreamSynchronize(p->stream));
             for (int k = 0; k < 7; ++k) {
@@ -2356,15 +3534,20 @@ API int ms_profile_ops(Engine *p, int rows, float *out8_ms) {
             }
         }
         CU(cudaEventRecord(ev[0], p->stream));
-        for (int it = 0; it < 5; ++it) {
-            p->launch_or_capture(p->g_target_logits[rows], (rows == 1 || rows == 4 || rows == 8 || rows == 16),
-                                 [&] { p->emit_target_forward(rows, true); });
+        for (int it = 0; it < 3; ++it) {
+            if (do_head) {
+                p->launch_or_capture(p->g_target_logits[rows], (rows == 1 || rows == 4 || rows == 8 || rows == 16),
+                                     [&] { p->emit_target_forward(rows, true); });
+            } else {
+                p->launch_or_capture(p->g_prefill[rows == 128 ? 2 : 0], (rows == 64 || rows == 128),
+                                     [&] { p->emit_target_forward(rows, false); });
+            }
         }
         CU(cudaEventRecord(ev[1], p->stream));
         CU(cudaStreamSynchronize(p->stream));
         float fms = 0.f;
         CU(cudaEventElapsedTime(&fms, ev[0], ev[1]));
-        acc[7] = fms / 5.f;
+        acc[7] = fms / 3.f;
         for (int i = 0; i < 9; ++i) cudaEventDestroy(ev[i]);
         for (int k = 0; k < 8; ++k) out8_ms[k] = acc[k];
         return 0;

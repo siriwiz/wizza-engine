@@ -1,11 +1,11 @@
-# Wizza Engine v2.5.21 on Linux x86-64
+# Wizza Engine v2.5.22 on Linux x86-64
 
 ## Prebuilt server
 
 Keep both Linux parts together in an empty folder. On Ubuntu 24.04 install the NVIDIA driver and Python 3.12 with venv. The package contains wheels for CPython 3.12 and 3.14. The Linux package runs the local API and Studio. Desktop is packaged for Windows.
 
 ```bash
-cat wizza-engine-v2.5.21-linux-x64.tar.gz.00{1,2} | tar -xz
+cat wizza-engine-v2.5.22-linux-x64.tar.gz.00{1,2} | tar -xz
 cd wizza-engine
 sha256sum -c SHA256SUMS
 bin/wizza-runtime-v2/wizza-runtime verify-all

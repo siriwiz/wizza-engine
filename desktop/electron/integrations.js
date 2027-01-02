@@ -18,7 +18,7 @@
     reload:'M20 10a8 8 0 1 0-1 6M20 4v6h-6',import:'M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5'
   };
   const icon=id=>'<svg width="16" height="16" viewBox="0 0 24 24" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.7" fill="none" aria-hidden="true"><path d="'+draw[id]+'"/></svg>';
-  const modes=[['ask','Ask','Review each file change and command.','shield'],['smart-auto','Smart Auto','Allow new text documents, folders and simple checks.','bolt'],['auto','Auto','Allow workspace file edits, folders and simple checks.','check'],['full-access','Full Access','Skip reviews for enabled tools, commands and MCP.','unlock']];
+  const modes=[['ask','Ask','Review each file change and command.','shield'],['smart-auto','Smart Auto','Allow new text documents, folders and simple checks.','bolt'],['auto','Auto','Allow workspace file edits, folders and simple checks.','edit'],['full-access','Full Access','Skip reviews for enabled tools, commands and MCP.','unlock']];
   document.addEventListener('DOMContentLoaded',()=>{
     document.body.insertAdjacentHTML('beforeend',
       '<dialog id="approval-card" aria-labelledby="approval-title"><div class="ap-top"><i></i><div><small></small><h2 id="approval-title"></h2></div><button id="ap-close" aria-label="Decline and close">'+icon('close')+'</button></div>'+
@@ -57,33 +57,38 @@
     host.addEventListener('approval-dismiss',id=>{if(activeId===id)finish(false);});
     const buttons=$('approval-modes');
     buttons.innerHTML=modes.map(([key,title,detail,shape])=>'<button data-mode="'+key+'"><span>'+icon(shape)+title+'<i></i></span><small>'+detail+'</small></button>').join('');
-    $('wz-agent').insertAdjacentHTML('afterend','<button id="wz-return-ask" hidden>'+icon('shield')+'Switch back to Ask</button>');
-    $('wz-return-ask').onclick=()=>mode('ask');
+    const menu=$('wz-tool-menu'), choices=$('wz-permissions'), tools=$('wz-tools');
+    choices.innerHTML=modes.map(([key,title,,shape])=>
+      '<button type="button" data-permission="'+key+'">'+icon(shape)+'<span>'+title+'</span>'+icon('check')+'</button>').join('');
     const note=$('pref-tools').querySelector('.approval-note');
     note.setAttribute('role','status');
     const normalNote=note.textContent;
     function select(value){
       const full=value==='full-access';
       document.documentElement.dataset.approval=value;
-      $('wz-return-ask').hidden=!full;
-      const tools=$('wz-tools');
-      tools.querySelector('span').textContent=full?'Full Access':'Tools';
-      tools.title=full?'Full Access · Open Tools to switch back to Ask':'Tools';
-      tools.setAttribute('aria-label',tools.title);
+      const [,name,,shape]=modes.find(([key])=>key===value);
+      tools.innerHTML=icon(shape)+'<span>'+name+'</span>'+icon('down');
+      tools.title='Permissions · '+name;
+      tools.setAttribute('aria-label','Permissions: '+name);
+      for(const b of choices.children)b.setAttribute('aria-pressed',String(b.dataset.permission===value));
       note.textContent=full?
         'Full Access stays on across local chats and restarts. Web searches send queries without review. Enabled commands and MCP tools can access the network and files outside your project using your Windows account.':
         value==='ask'?normalNote:'Simple checks are Get-Date, Get-Host and Get-Location. Other commands, Node scripts, web searches and MCP calls still ask.';
 
       for(const b of buttons.children)b.setAttribute('aria-pressed',String(b.dataset.mode===value));
     }
+    // One host-backed setting for both pickers. Keep the last confirmed
+    // selection visible until the controller accepts the change.
+    const allChoices=[...buttons.children,...choices.children];
     async function mode(value){
-      $('wz-return-ask').disabled=true;
-      for(const b of buttons.children)b.disabled=true;
-      try{select(await host.approvalMode(value));}
-      catch{window.wizzaUI.toast('Unable to update approval settings');}
-      finally{$('wz-return-ask').disabled=false;for(const b of buttons.children)b.disabled=false;}
+      for(const b of allChoices)b.disabled=true;
+      try{
+        select(await host.approvalMode(value));
+        if(value&&menu.matches(':popover-open')){menu.hidePopover();tools.focus();}
+      }catch{window.wizzaUI.toast('Unable to update approval settings');}
+      finally{for(const b of allChoices)b.disabled=false;}
     }
-    for(const b of buttons.children)b.onclick=()=>mode(b.dataset.mode);
+    for(const b of allChoices)b.onclick=()=>mode(b.dataset.mode||b.dataset.permission);
     mode();
     $('pref-refresh').innerHTML=icon('reload');
     $('pref-import').innerHTML=icon('import')+'Import JSON';

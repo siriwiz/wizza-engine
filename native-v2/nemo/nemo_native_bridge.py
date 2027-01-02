@@ -47,7 +47,10 @@ class NativeNemo:
             if self.decoder.draft:
                 suffix=' adaptive' if self.decoder.confidence or (self.decoder.adaptive and self.decoder.window<=3) else ''
                 self.cfg['drafter_label']=f'DFlash2 · window {self.decoder.window}{suffix}'
-                if getattr(self.decoder,'mtp',False):self.cfg['drafter_label']+=' + NextN Q4'
+                if getattr(self.decoder,'dmtp_active',False):self.cfg['drafter_label']+=' + DMTP-5'
+                elif getattr(self.decoder,'mtp',False):self.cfg['drafter_label']+=' + NextN Q4'
+            elif getattr(self.decoder,'dmtp_active',False):
+                self.cfg['drafter_label']=f'DMTP-5 · window {self.decoder.window}'
             tune_summary(self.cfg['drafter_label'], self.tuning)
             fusion=self.tuning.get("fused",{})
             if fusion.get("selected"):
@@ -61,7 +64,9 @@ class NativeNemo:
             _draft_p=self.cfg.get('nemo_draft')
             self._draft_sha16=short_sha256(Path(_draft_p)) if (_draft_p and _draft_p!='pack' and Path(_draft_p).is_file()) else None
             kv_q8=bool(getattr(dec,'kv_q8',False))
-            kv_bytes=8*(688 if kv_q8 else 1280)*self.max_context
+            kv_q4=bool(getattr(dec,'kv_q4',False))
+            vmm_info=dec.vmm_stats() if hasattr(dec,'vmm_stats') else {}
+            kv_bytes=8*(368 if kv_q4 else (688 if kv_q8 else 1280))*self.max_context
             if dec.draft:
                 kv_bytes+=4*4096*4096
                 if getattr(dec,'mixed_draft',False):
@@ -69,7 +74,8 @@ class NativeNemo:
                 else:
                     kv_bytes+=(2176 if kv_q8 else 4096)*self.max_context
                 if getattr(dec,'mtp',False):kv_bytes+=1280*self.max_context
-            kv_label='Q8_0 KV' if kv_q8 else 'FP16 KV'
+            kv_label='Q4_0 KV' if kv_q4 else ('Q8_0 KV' if kv_q8 else 'FP16 KV')
+            if vmm_info.get('elastic_on'):kv_label+=' (Elastic VMM)'
             sp_max=getattr(dec,'stream_prefill_max',0)
             pf_label=f'stream {sp_max}' if sp_max>=64 else f'prefill {getattr(dec,"prefill_max",dec.width)}'
             self.data=dict(layer_types=dec.layer_types,moe_layers=dec.moe_layers,nano_runtime="wizza-nano-1", uses_llamacpp=False, expert_cache_gib=cache,expert_slots_active=dec.slots,expert_slots_total=len(dec.moe_layers)*512,
@@ -82,7 +88,11 @@ class NativeNemo:
                            stream_prefill_size=sp_max,
                            verification_batch_size=getattr(dec,'verify_max',dec.width) if dec.draft else 0,
                            kv_cells_active=self.max_context,kv_cells_max=self.max_context,
-                           kv_mode='q8_0' if kv_q8 else 'f16',
+                           kv_mode='q4_0' if kv_q4 else ('q8_0' if kv_q8 else 'f16'),
+                           vmm_elastic=bool(vmm_info.get('elastic_on')),
+                           vmm_kv_mapped_mib=round(vmm_info.get('kv_mapped',0)/2**20,2),
+                           vmm_pool_mapped_mib=round(vmm_info.get('pool_mapped',0)/2**20,2),
+                           vmm_borrowed_chunks=int(vmm_info.get('borrowed_chunks',0)),
                            kv_gib=kv_bytes/2**30,drafter=self.cfg['drafter_label'],
                            prompt_kernels_line=f'Wizza Nano CUDA v2 · {kv_label} · INT8 TC · {len(dec.moe_layers)} MoE · {pf_label}')
             event("CACHE", f"{dec.slots:,} fixed + {dec.spare_slots:,} temporary GPU slots · {cache:.2f} GiB fixed")

@@ -8,6 +8,7 @@ document.addEventListener('DOMContentLoaded',()=>{
     btn('frameBack','Back (Alt+Left)','<path d="m15 5-7 7 7 7"/>')+
     btn('frameForward','Forward (Alt+Right)','<path d="m9 5 7 7-7 7"/>')+
     '<span class="dragSpace"></span></div>');
+  const syncTabs=ui.mountSessionTabs($('windowBar'));
   const stack=[],same=(a,b)=>a&&b&&a.view===b.view&&(a.view!=='chat'||a.id===b.id);
   let index=-1;
   function find(dir){
@@ -24,6 +25,7 @@ document.addEventListener('DOMContentLoaded',()=>{
     $('frameSidebar').setAttribute('aria-expanded',String(!$('sidebar').inert));
     $('frameBack').disabled=find(-1)===-1;
     $('frameForward').disabled=find(1)===-1;
+    syncTabs();
   }
   function go(dir){
     const target=find(dir);
@@ -333,25 +335,30 @@ document.addEventListener('DOMContentLoaded',()=>{
   editor.innerHTML='<form method="dialog"><h3 id="msgEditTitle"></h3><textarea rows="6" aria-label="Message text"></textarea>'+
     '<p></p><footer><button value="cancel" formnovalidate>Cancel</button><button value="apply"></button></footer></form>';
   document.body.append(editor);
-  function changeMessage(card,remove){
+  async function changeMessage(card,remove){
     if(ui.streaming())return ui.toast('Stop generation first.');
     const session=ui.session(),msg=session.messages.find(m=>m.id===card.dataset.msgId);
     if(!msg)return;
+    if(remove){
+      const preview=(msg.content||'').trim().slice(0,180);
+      if(await window.wizzaConfirm('deleteMessage',preview)&&session===ui.session()&&!ui.streaming()&&session.messages.includes(msg))
+        ui.revise(msg,null);
+      return;
+    }
     const field=editor.querySelector('textarea'),apply=editor.querySelector('[value=apply]');
-    $('msgEditTitle').textContent=remove?'Delete this message?':'Edit message';
-    editor.querySelector('p').textContent=remove?'Only this message will be removed from the chat.':'Changes are saved locally. Other replies stay as they are.';
-    editor.classList.toggle('remove',remove);
-    field.hidden=remove;field.value=msg.content||'';field.required=!remove;
-    field.oninput=()=>{apply.disabled=!remove&&!field.value.trim();};
+    $('msgEditTitle').textContent='Edit message';
+    editor.querySelector('p').textContent='Changes are saved locally. Other replies stay as they are.';
+    field.value=msg.content||'';field.required=true;
+    field.oninput=()=>{apply.disabled=!field.value.trim();};
     field.oninput();
-    apply.textContent=remove?'Delete':'Save changes';
+    apply.textContent='Save changes';
     editor.returnValue='';
     editor.onclose=()=>{
       if(editor.returnValue==='apply'&&session===ui.session()&&!ui.streaming())
-        ui.revise(msg,remove?null:field.value.trim());
+        ui.revise(msg,field.value.trim());
     };
     editor.showModal();
-    if(remove)editor.querySelector('[value=cancel]').focus();else field.focus();
+    field.focus();
   }
   const shapes={
     copy:'<rect x="8" y="8" width="13" height="13" rx="2.5"/><path d="M15 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v9a1 1 0 0 0 1 1h1"/>',

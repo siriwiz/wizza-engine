@@ -2,9 +2,10 @@
 // Draft KV is a ring, so write only the accepted prefix, never the rejected suffix.
 void batch(const int *input, int n, bool verify, int *best, float *logits) {
     bool is_prefill_n = (!verify && (n == width_max || (n <= prefill_max && (n == 4 || n == 8 || n == 16 || n == 32))));
-    if (pending || n <= 1 || (!verify && !is_prefill_n) || (verify && (!draft || n > verify_max || !best)) ||
+    if (pending || n <= 1 || (!verify && !is_prefill_n) || (verify && (!(draft || dmtp.active) || n > verify_max || !best)) ||
         n > ctx - pos || (pos < 2048 && pos + n > 2048))
         throw runtime_error("invalid batch or uncommitted verification");
+    if (!ensure_kv_for(pos + n)) throw runtime_error("elastic KV growth failed");
     int positions[32];
     for (int t = 0; t < n; ++t) {
         if (input[t] < 0 || input[t] >= V) throw runtime_error("invalid token");
@@ -40,13 +41,25 @@ void batch(const int *input, int n, bool verify, int *best, float *logits) {
     if(verify && logits) memcpy(logits,host_scores,n*V*sizeof(float));
     if (verify) {
         for (int t = 0; t < n; ++t) {
+            last_batch_in[t] = input[t];
             int *a = ret + t*1025;
             if (a[1024]<0 || a[1024]>=1024 || a[a[1024]]<0 || a[a[1024]]>=V)
                 throw runtime_error("invalid verification result");
             best[t] = a[a[1024]];
         }
+        last_batch_pos = pos;
         pending = n;
-    } else pos += n;
+    } else {
+        if (dmtp.active && n > 0) {
+            const int start_t = max(0, n - 1);
+            if (pos + start_t > 0 && dmtp.has_valid_h)
+                dmtp_ring_ingest_one(input[start_t], dmtp.h_prev, pos + start_t);
+            CU(cudaMemcpyAsync(dmtp.h_prev, dmtp_h_buf + size_t(n - 1) * E, E * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+            dmtp.has_valid_h = true;
+            dmtp.h_pos_synced = pos + n;
+        }
+        pos += n;
+    }
 }
 void commit(int n) {
     if (n < 1 || n > pending) throw runtime_error("invalid verified prefix");
@@ -59,13 +72,26 @@ void commit(int n) {
             CU(cudaMemcpyAsync(z.hist, src, HIST*sizeof(float), cudaMemcpyDeviceToDevice, stream));
             CU(cudaMemcpyAsync(z.state, src+HIST, STATE*sizeof(float), cudaMemcpyDeviceToDevice, stream));
         }
-        if(n>1) CU(cudaMemcpyAsync(draft_map,draft_map+(n-1)*EXTRA,EXTRA*sizeof(int),cudaMemcpyDeviceToDevice,stream));
-        inject_prefix(n);
+        if(draft && n>1) CU(cudaMemcpyAsync(draft_map,draft_map+(n-1)*EXTRA,EXTRA*sizeof(int),cudaMemcpyDeviceToDevice,stream));
+        if(draft) inject_prefix(n);
         stamp_position<<<1,1,0,stream>>>(step,n);
         finish_capture(g);
     }
     CU(cudaGraphLaunch(g,stream));
     CU(cudaStreamSynchronize(stream));
+    if (dmtp.active) {
+        for (int k = 0; k < n; ++k) {
+            const float *hk = (k == 0) ? dmtp.h_prev : (dmtp_h_buf + size_t(k - 1) * E);
+            if (last_batch_pos + k > 0 && (k > 0 || dmtp.has_valid_h))
+                dmtp_ring_ingest_one(last_batch_in[k], hk, last_batch_pos + k);
+            if (dmtp.use_proxy && last_batch_in[k] >= dmtp.base_rows)
+                dmtp.note_ctx_token(last_batch_in[k], wt("output.weight"), stream);
+        }
+        CU(cudaMemcpyAsync(dmtp.h_prev, dmtp_h_buf + size_t(n - 1) * E, E * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+        CU(cudaStreamSynchronize(stream));
+        dmtp.has_valid_h = true;
+        dmtp.h_pos_synced = pos + n;
+    }
     pos += n;
     pending = 0;
 }

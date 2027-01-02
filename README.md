@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/siriwiz/wizza-engine/releases/tag/v2.5.21"><img src="https://img.shields.io/badge/Release-v2.5.21-BEFF39?style=for-the-badge&amp;labelColor=141614&amp;logo=github&amp;logoColor=BEFF39" alt="Release v2.5.21"></a>
+  <a href="https://github.com/siriwiz/wizza-engine/releases/tag/v2.5.22"><img src="https://img.shields.io/badge/Release-v2.5.22-BEFF39?style=for-the-badge&amp;labelColor=141614&amp;logo=github&amp;logoColor=BEFF39" alt="Release v2.5.22"></a>
   <a href="#get-started"><img src="https://img.shields.io/badge/Windows-CUDA%2012-DEF7A8?style=for-the-badge&amp;labelColor=141614&amp;logo=nvidia&amp;logoColor=DEF7A8" alt="Windows CUDA 12"></a>
   <a href="https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF"><img src="https://img.shields.io/badge/Qwen4-AtomicChat-FFDC66?style=for-the-badge&amp;labelColor=141614&amp;logo=huggingface&amp;logoColor=FFDC66" alt="Qwen4 on AtomicChat"></a>
   <br>
@@ -28,13 +28,13 @@
 
 ## Get started
 
-[What's new in v2.5.21](docs/release-2.5.21.md)
+[What's new in v2.5.22](docs/release-2.5.22.md)
 
 | Platform | Download | First step |
 | --- | --- | --- |
-| Windows 10/11 x64 | [Desktop part 1](https://github.com/siriwiz/wizza-engine/releases/download/v2.5.21/wizza-engine-v2.5.21-windows-x64.7z.001) + [part 2](https://github.com/siriwiz/wizza-engine/releases/download/v2.5.21/wizza-engine-v2.5.21-windows-x64.7z.002) | Save both together. Extract `.001` with [7-Zip](https://www.7-zip.org/). |
-| Linux x64 | [Server part 1](https://github.com/siriwiz/wizza-engine/releases/download/v2.5.21/wizza-engine-v2.5.21-linux-x64.tar.gz.001) + [part 2](https://github.com/siriwiz/wizza-engine/releases/download/v2.5.21/wizza-engine-v2.5.21-linux-x64.tar.gz.002) | [Extract both parts](docs/linux-source.md#prebuilt-server) for all four models. Use Python 3.12 or 3.14 with venv. |
-| Linux build | [Source](https://github.com/siriwiz/wizza-engine/archive/refs/tags/v2.5.21.tar.gz) | Install the [build tools](docs/linux-source.md#prerequisites), then run `bash build-linux.sh`. |
+| Windows 10/11 x64 | [Desktop part 1](https://github.com/siriwiz/wizza-engine/releases/download/v2.5.22/wizza-engine-v2.5.22-windows-x64.7z.001) + [part 2](https://github.com/siriwiz/wizza-engine/releases/download/v2.5.22/wizza-engine-v2.5.22-windows-x64.7z.002) | Save both together. Extract `.001` with [7-Zip](https://www.7-zip.org/). |
+| Linux x64 | [Server part 1](https://github.com/siriwiz/wizza-engine/releases/download/v2.5.22/wizza-engine-v2.5.22-linux-x64.tar.gz.001) + [part 2](https://github.com/siriwiz/wizza-engine/releases/download/v2.5.22/wizza-engine-v2.5.22-linux-x64.tar.gz.002) | [Extract both parts](docs/linux-source.md#prebuilt-server) for all four models. Use Python 3.12 or 3.14 with venv. |
+| Linux build | [Source](https://github.com/siriwiz/wizza-engine/archive/refs/tags/v2.5.22.tar.gz) | Install the [build tools](docs/linux-source.md#prerequisites), then run `bash build-linux.sh`. |
 
 Use a current NVIDIA driver. Download your target GGUF separately and keep all shards together with their original names. Auto Pack prepares the model on first use. AutoTune checks your GPU, CPU and available memory.
 

@@ -235,11 +235,16 @@
     return sess;
   }
 
-  function deleteSession(id, ev) {
+  async function deleteSession(id, ev) {
     ev?.stopPropagation();
-    if (state.isStreaming || !confirm("Delete this conversation?")) return;
+    const target = state.sessions.find(s => s.id === id);
+    if (state.isStreaming || !target) return;
+    const approved = window.wizzaConfirm
+      ? await window.wizzaConfirm("deleteChat", target.messages.length ? target.title : draftTitle(target) || target.title)
+      : confirm("Delete this conversation?");
+    if (!approved || state.isStreaming || !state.sessions.includes(target)) return;
     textDrafts.delete(id);
-    attachments.clear(state.sessions.find(s => s.id === id));
+    attachments.clear(target);
     state.sessions = state.sessions.filter((s) => s.id !== id);
     if (!state.sessions.length) {
       createNewSession(false);
@@ -1916,7 +1921,7 @@
     }
     const lines = [
       `# ${sess.title}`,
-      `> Exported from **Wizza Engine v2.5.21 (HyperCore)** • Model: \`${state.settings.model}\` • Endpoint: \`${normalizeBaseUrl(state.settings.baseUrl)}\``,
+      `> Exported from **Wizza Engine v2.5.22 (HyperCore)** • Model: \`${state.settings.model}\` • Endpoint: \`${normalizeBaseUrl(state.settings.baseUrl)}\``,
       "",
     ];
     sess.messages.forEach((m) => {
@@ -2154,10 +2159,14 @@
       if (state.abortCtrl) state.abortCtrl.abort();
     });
     $("btnExportChat")?.addEventListener("click", exportCurrentChatMarkdown);
-    $("btnClearChat")?.addEventListener("click", () => {
+    $("btnClearChat")?.addEventListener("click", async () => {
       if (state.isStreaming) return;
       const sess = getActiveSession();
-      if (sess && sess.messages.length && confirm("Clear all messages in this chat?")) {
+      if (!sess?.messages.length) return;
+      const approved = window.wizzaConfirm
+        ? await window.wizzaConfirm("clearChat", sess.title)
+        : confirm("Clear all messages in this chat?");
+      if (approved && !state.isStreaming && sess === getActiveSession()) {
         textDrafts.delete(sess.id);
         attachments.clear(sess);
         sess.messages = [];

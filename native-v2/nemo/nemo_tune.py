@@ -31,7 +31,9 @@ def profile_path(cfg, context, draft, free=None):
     io = [os.getenv(k) for k in ('WIZZA_NEMO_READERS','WIZZA_NEMO_NO_HINT','WIZZA_NEMO_FLAT_CACHE','WIZZA_NEMO_CLASSIC_MX',
              'WIZZA_NEMO_HITS_FIRST','WIZZA_NEMO_LOOKAHEAD','WIZZA_NEMO_FETCH_CTAS',
              'WIZZA_NEMO_NO_TC','WIZZA_NEMO_NO_PF_LOANS','WIZZA_NEMO_DRAFT_KV','WIZZA_NEMO_XXS_LUT','WIZZA_NEMO_FUSION','WIZZA_NEMO_FUSE_XXS','WIZZA_NEMO_NO_ROUTED_STREAM','WIZZA_NEMO_SERIAL_FETCH','WIZZA_NEMO_STALL_CACHE',
-             'WIZZA_NEMO_HINTS','WIZZA_NEMO_DRAFT_TILES','WIZZA_NEMO_COST_WINDOW','WIZZA_NEMO_SUFFIX_CHAIN','WIZZA_NEMO_DRAFT_CONF','WIZZA_NEMO_KV')]
+             'WIZZA_NEMO_HINTS','WIZZA_NEMO_DRAFT_TILES','WIZZA_NEMO_COST_WINDOW','WIZZA_NEMO_SUFFIX_CHAIN','WIZZA_NEMO_DRAFT_CONF','WIZZA_NEMO_KV',
+             'WIZZA_NEMO_ELASTIC_KV','WIZZA_NEMO_ADMIT_MARGIN','WIZZA_NEMO_ADMIT_MIN_USES','WIZZA_NEMO_SCRATCH_SLOTS','WIZZA_NEMO_POOL_FLOOR_PCT',
+             'WIZZA_NEMO_DMTP_HOT','WIZZA_NEMO_DMTP_RING','WIZZA_NEMO_DMTP_PROXY','WIZZA_NEMO_DMTP_CONF','WIZZA_NEMO_NO_DMTP')]
     if os.getenv('WIZZA_NEMO_MTP_Q4'):io.append(stamp(Path(os.environ['WIZZA_NEMO_MTP_Q4'])))
     key = [cfg['nemo_hardware'], io, os.getenv('WIZZA_NEMO_CPU_EXPERTS','auto'), context, (len(staged)+3)//4, [stamp(p) for p in files]]
     digest = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()
@@ -304,10 +306,48 @@ def select(cfg, context):
         else:
             source = 'cached'
             _restore_fusion(d,fused)
-        if window:
-            d.calibrating=False
+        if window == 0:
+            # 3-way AutoTune: test standalone DMTP-5 if an MTP sidecar is available.
+            from nemo_native_decoder import find_mtp_sidecar
+            mtp_sidecar = find_mtp_sidecar(target)
+            if mtp_sidecar and os.getenv('WIZZA_NEMO_NO_DMTP') != '1':
+                dm = None
+                try:
+                    dm = Decoder(target, context, 'dmtp5', pin_budget=budget, **options)
+                    if getattr(dm, 'dmtp_active', False):
+                        dm.calibrating = True
+                        dm_out, dm_rate = measure(dm, 5)
+                        if source == 'measured' and dm_out == reference and dm_rate > 1.025 * rates.get('0', 0):
+                            rates['dmtp5'] = dm_rate
+                            dm.calibrating = False
+                            d.close()
+                            return dm, dict(source='measured', window=dm.window, rates=rates, confidence=False, cpu=cpu, fused=fused, dmtp5=True)
+                    dm.close()
+                except (RuntimeError, ValueError, OSError, MemoryError, KeyError):
+                    if dm: dm.close()
+            d.close()
+        else:
+            if source == 'measured' and os.getenv('WIZZA_NEMO_NO_DMTP') != '1':
+                from nemo_native_decoder import find_mtp_sidecar
+                mtp_sidecar = find_mtp_sidecar(target)
+                if mtp_sidecar:
+                    dm = None
+                    try:
+                        dm = Decoder(target, context, 'dmtp5', pin_budget=budget, **options)
+                        if getattr(dm, 'dmtp_active', False):
+                            dm.calibrating = True
+                            dm_out, dm_rate = measure(dm, 5)
+                            rates['dmtp5'] = dm_rate
+                            if dm_out == reference and dm_rate > 1.025 * rates.get(str(window), 0):
+                                save(path, dict(rates=rates, cpu=cpu, fused=fused, dmtp5=True))
+                                dm.calibrating = False
+                                d.close()
+                                return dm, dict(source='measured', window=dm.window, rates=rates, confidence=False, cpu=cpu, fused=fused, dmtp5=True)
+                        dm.close()
+                    except (RuntimeError, ValueError, OSError, MemoryError, KeyError):
+                        if dm: dm.close()
+            d.calibrating = False
             return tuned(d, source, window, rates)
-        d.close()
     except (RuntimeError, ValueError, OSError, MemoryError, KeyError) as exc:
         if d:
             d.close()

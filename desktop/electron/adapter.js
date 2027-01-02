@@ -17,6 +17,7 @@ paintMonitor=data=>{studioMonitor(data);window.wizzaUI.refreshRail?.(data);windo
 openSettings=(connection=false)=>window.wizzaUI.showSettings(!!connection);
 window.wizzaUI={
   usedContext, persist:saveState,
+  importUsage:()=>window.wizzaUsage.importHistory(state.sessions),
   refreshTheme:()=>{if(state.activeView==='xray')paintMonitor(state.telemetry);},
   queuePoll,telemetry:()=>state.telemetry,
   samplingLimits:advancedFields,
@@ -80,6 +81,24 @@ window.wizzaUI={
     scroll.scrollTop=top;
   }
 };
+// Keep Desktop's workspace tree independent of the flat Studio chat list.
+renderSessionList=window.wizzaSessionTree({
+  sessions:()=>state.sessions, draftTitle, deleteSession, trash:icon('trash'),
+  start(project){
+    const ui=window.wizzaUI;
+    if(ui.streaming())return showToast('Finish the current reply before starting another chat.');
+    if(project&&!ui.local())return showToast('Connect to the local engine to use a workspace folder.');
+    rememberDraft();
+    const current=getActiveSession();
+    const blank=!current.messages.length&&!draftTitle(current);
+    const session=blank&&(!current.project||current.project.id===project?.id)?current:createNewSession(false);
+    if(project)session.project=project;
+    saveState();
+    renderSessionList();renderChatMessages();switchView('chat');
+    $('chatInput').focus();
+  }
+});
+window.wizzaUI.refreshSessionList=renderSessionList;
 // Use the same renderer for stored messages and the final stream update.
 buildMetricsHtml=function compactMetrics(metrics){
   if(!metrics)return '';

@@ -57,34 +57,48 @@ def tokenizer(header,fields):
             return b''.join(self.piece(i) for i in ids).decode('utf8','replace')
     return BPE(),vocab
 def load_mtp(path,identity,context):
-    """Only the Wizza NextN Q4 sidecar. The shared head belongs to the target."""
+    """Load any NemoChonk NextN / DMTP-5 sidecar (Q4/Q8/BF16/MXFP4/etc.). Shared head belongs to target."""
     path=Path(path).resolve(strict=True)
     meta,raw,_,_=pack.scan(path)
     if (meta.get('general.architecture')!='nemochonk' or meta.get('tokenizer_sha256')!=identity
             or meta.get('nemochonk.nextn_predict_layers')!=1 or meta.get('nemochonk.context_length',0)<context):
         raise ValueError('MTP architecture, tokenizer or context mismatch')
-    expected={}
+    expected_shapes={}
     for key in ('nextn.hnorm','nextn.enorm','nextn.shared_head_norm','ffn_norm','ffn_pre_exp_norm','attn_norm'):
-        expected[key+'.weight']=([3072],0)
+        expected_shapes[key+'.weight']=[3072]
     for key in ('indexer.k_norm','indexer.q_norm'):
-        for suffix in ('.weight','.bias'):expected[key+suffix]=([128 if 'k_norm' in key else 3072],0)
+        for suffix in ('.weight','.bias'):expected_shapes[key+suffix]=[128 if 'k_norm' in key else 3072]
     for key,n,m in [('nextn.eh_proj',6144,3072),('attn_q',3072,4096),('attn_k',3072,256),
                     ('attn_v',3072,256),('attn_output',4096,3072),('indexer.attn_k',3072,128),
                     ('indexer.attn_q_b',3072,512),('ffn_latent_down',3072,768),('ffn_latent_up',768,3072),
                     ('ffn_up_shexp',3072,4096),('ffn_down_shexp',4096,3072)]:
-        expected[key+'.weight']=([n,m],8)
-    expected.update({'ffn_routed_norm.weight':([768],0),'indexer.proj.weight':([3072,4],0),
-                     'ffn_gate_inp.weight':([3072,512],0),'exp_probs_b.bias':([512],0),
-                     'ffn_up_exps.weight':([768,4096,512],39),'ffn_down_exps.weight':([4096,768,512],39)})
+        expected_shapes[key+'.weight']=[n,m]
+    expected_shapes.update({'ffn_routed_norm.weight':[768],'indexer.proj.weight':[3072,4],
+                            'ffn_gate_inp.weight':[3072,512],'exp_probs_b.bias':[512],
+                            'ffn_up_exps.weight':[768,4096,512],'ffn_down_exps.weight':[4096,768,512]})
     tensors={k[7:]:v for k,v in raw.items() if k.startswith('blk.40.')}
-    if tensors.keys()!=expected.keys():raise ValueError('Incomplete or unsupported NextN block')
+    if tensors.keys()!=expected_shapes.keys():raise ValueError('Incomplete or unsupported NextN block')
     size=path.stat().st_size
     for key,w in tensors.items():
-        shape,ty=expected[key]
-        nbytes=math.prod(shape)*{0:128,8:34,39:17}[ty]//32
-        if (w['type']!=ty or w['shape']!=shape or w['bytes']!=nbytes or
-                not 0<=w['offset']<=size-nbytes):raise ValueError('Unsupported MTP tensor '+key)
+        if w['shape']!=expected_shapes[key] or w['bytes']<=0 or not 0<=w['offset']<=size-w['bytes']:
+            raise ValueError('Unsupported MTP tensor '+key)
     return [(path,tensors)]
+
+
+def find_mtp_sidecar(target):
+    """Auto-discover a matching mtp-*.gguf sidecar near the target model."""
+    env_p = os.getenv("WIZZA_NEMO_MTP_Q4")
+    if env_p and Path(env_p).is_file():
+        return Path(env_p).resolve()
+    t = Path(target).resolve()
+    for folder in (t.parent, t.parent.parent / "mistral5-nano-iq2-xxs"):
+        if not folder.is_dir():
+            continue
+        for pat in ("mtp-*Q4*.gguf", "mtp-*.gguf"):
+            hits = sorted(folder.glob(pat))
+            if hits:
+                return hits[0].resolve()
+    return None
 
 def validate(parts,draft=False):
     layouts=json.loads((here/'layout.json').read_bytes())
@@ -268,7 +282,10 @@ def available_ram():
         status=(c.c_ulonglong*8)()
         status[0]=c.sizeof(status)
         if c.windll.kernel32.GlobalMemoryStatusEx(c.byref(status)):
-            return status[2]
+            phys=int(status[2])
+            commit=int(status[4]) # ullAvailPageFile: Windows WDDM commit safety cap
+            safe_commit=max(0,commit-(2<<30))
+            return min(phys,safe_commit)
     else:
         try:
             for line in Path('/proc/meminfo').read_text().splitlines():
@@ -289,7 +306,8 @@ class Decoder:
         pack.ensure_pack(self.target,folder,mode="verify" if verify_pack else None)
         a,t,h,info=pack.scan(self.target)
         verify_architecture(h,info['metadata'])
-        self.draft=draft
+        dmtp_only = (draft == 'dmtp5')
+        self.draft = None if dmtp_only else draft
         parts=[]
         identity=pack.target_id(self.target,catalog=parts)
         validate(parts)
@@ -303,23 +321,29 @@ class Decoder:
         if not 1<=context<=min(a['nemochonk.context_length'],1048576):
             raise ValueError('Context outside the GGUF range')
         drafts=[]
-        if draft:
-            if draft=='pack':
+        if self.draft:
+            if self.draft=='pack':
                 file=root/pack.COMPACT
                 if not file.is_file():file=root/pack.BUILTIN
-            else:file=Path(draft).resolve()
-            pack.verify(file,identity, draft=='pack')
+            else:file=Path(self.draft).resolve()
+            pack.verify(file,identity, self.draft=='pack')
             meta,weights,_,_=pack.scan(file)
             if context>meta['dflash.context_length']:raise ValueError('Draft context too short')
             drafts=[(file,weights)]
             validate(drafts,True)
-        sidecar=os.getenv("WIZZA_NEMO_MTP_Q4") if draft else None
+        sidecar = str(find_mtp_sidecar(self.target) or "") if dmtp_only else os.getenv("WIZZA_NEMO_MTP_Q4")
+        if dmtp_only and not sidecar:
+            raise FileNotFoundError("DMTP-5 requested but no mtp-*.gguf sidecar found")
+        if not self.draft and not dmtp_only:
+            sidecar = None
         self.mtp=bool(sidecar)
+        self.dmtp_only=dmtp_only
+        self.dmtp_active=False
         mtp_files=[]
         if sidecar:
-            if not hasattr(L,'nc_mtp'):raise ValueError('Nemo DLL requires MTP support')
-            L.nc_mtp.argtypes=[c.c_void_p,c.c_int]
+            if hasattr(L,'nc_mtp'): L.nc_mtp.argtypes=[c.c_void_p,c.c_int]
             mtp_files=load_mtp(sidecar,identity,context)
+        draft = self.draft
         free=available_ram()
         if pin_budget is not None:
             free=min(free,pin_budget) if free is not None else pin_budget
@@ -392,6 +416,31 @@ class Decoder:
         self.has_kv_q8=hasattr(L,'nc_kv_q8')
         if self.has_kv_q8:
             L.nc_kv_q8.argtypes=[ptr]
+        self.has_kv_mode=hasattr(L,'nc_kv_mode')
+        if self.has_kv_mode:
+            L.nc_kv_mode.argtypes=[ptr]
+        self.has_vmm_stats=hasattr(L,'nc_vmm_stats')
+        if self.has_vmm_stats:
+            L.nc_vmm_stats.argtypes=[ptr,c.POINTER(c.c_size_t),c.POINTER(c.c_size_t),c.POINTER(c.c_size_t),c.POINTER(c.c_int)]
+        self.has_reserve_vram=hasattr(L,'nc_reserve_vram')
+        if self.has_reserve_vram:
+            L.nc_reserve_vram.argtypes=[ptr,c.c_size_t]
+            L.nc_reserve_vram.restype=c.c_size_t
+        self.has_dmtp=hasattr(L,'nc_dmtp_enabled') and hasattr(L,'nc_dmtp_propose')
+        if self.has_dmtp:
+            L.nc_dmtp_enabled.argtypes=[ptr]
+            L.nc_dmtp_propose.argtypes=[ptr,c.c_int,ptr,c.c_int]
+            if hasattr(L,'nc_dmtp_commit'): L.nc_dmtp_commit.argtypes=[ptr,c.c_int]
+        self.has_slots=hasattr(L,'nc_set_slots') and hasattr(L,'nc_slot_step_batch')
+        if self.has_slots:
+            L.nc_set_slots.argtypes=[ptr,c.c_int]
+            L.nc_slot_prefill.argtypes=[ptr,c.c_int,ptr,c.c_int]
+            L.nc_slot_step_batch.argtypes=[ptr,ptr,ptr,c.c_int,ptr,ptr]
+            L.nc_slot_park.argtypes=[ptr,c.c_int,ptr,c.c_int]
+            L.nc_slot_park.restype=c.c_uint64
+            L.nc_slot_restore.argtypes=[ptr,c.c_int,c.c_uint64]
+            L.nc_slot_discard.argtypes=[ptr,c.c_int]
+            L.nc_slot_pos.argtypes=[ptr,c.c_int]
         self.has_verify_max=hasattr(L,'nc_verify_max')
         if self.has_verify_max:
             L.nc_verify_max.argtypes=[ptr]
@@ -468,14 +517,22 @@ class Decoder:
             self.prefill_max=L.nc_prefill_max(self.p) if self.has_prefill_max else self.width
             self.stream_prefill_max=L.nc_stream_prefill_max(self.p) if self.has_stream_prefill else 0
             self.kv_q8=bool(L.nc_kv_q8(self.p)) if self.has_kv_q8 else False
+            self.kv_mode_id=int(L.nc_kv_mode(self.p)) if self.has_kv_mode else (1 if self.kv_q8 else 0)
+            self.kv_q4=(self.kv_mode_id==2)
             self.mixed_draft=bool(draft and self.kv_q8 and context>=16384 and
                                   hasattr(L,'nc_fused') and os.getenv('WIZZA_NEMO_DRAFT_KV')=='mixed')
-            self.verify_max=L.nc_verify_max(self.p) if (draft and self.has_verify_max) else (min(4,self.width) if draft else 0)
+            self.dmtp_active = bool(self.has_dmtp and L.nc_dmtp_enabled(self.p))
+            spec_on = bool(draft or self.dmtp_active)
+            self.verify_max=L.nc_verify_max(self.p) if (spec_on and self.has_verify_max) else (min(4,self.width) if spec_on else 0)
             if draft and self.max_draft>=8 and self.verify_max>=8:
                 self.confidence=True
                 self.adaptive=True
                 self.window=self.current_window=8
-            if draft:self.worker_count=_worker_budget(max(self.width,self.verify_max))
+            elif self.dmtp_active and not draft:
+                self.confidence=False
+                self.adaptive=False
+                self.window=self.current_window=min(5,max(1,self.verify_max-1))
+            if spec_on:self.worker_count=_worker_budget(max(self.width,self.verify_max))
             self.slots=L.nc_slots(self.p)
             self.io_readers=0
             if hasattr(L,'nc_io_readers'):
@@ -492,13 +549,53 @@ class Decoder:
         except BaseException:
             self.close()
             raise
-        event("LOAD", f"{'DFlash2' if draft else 'Direct'} loaded in {time.perf_counter()-start:.2f} s")
+        event("LOAD", f"{('DFlash2' if draft else ('DMTP-5' if self.dmtp_active else 'Direct'))} loaded in {time.perf_counter()-start:.2f} s")
     def _refresh_spares(self):
         # Read the native cursor only from the inference thread, never the UI.
         if self._spare:
             size=c.c_size_t()
             self.spare_slots=self._spare(self.p,c.byref(size))
             self.spare_bytes=size.value
+    def vmm_stats(self):
+        if not getattr(self,'has_vmm_stats',False) or not self.p:
+            return dict(kv_mapped=0,pool_mapped=0,borrowed_chunks=0,elastic_on=False)
+        kv_m=c.c_size_t(); pl_m=c.c_size_t(); br=c.c_size_t(); on=c.c_int()
+        self.lib.nc_vmm_stats(self.p,c.byref(kv_m),c.byref(pl_m),c.byref(br),c.byref(on))
+        return dict(kv_mapped=kv_m.value,pool_mapped=pl_m.value,borrowed_chunks=br.value,elastic_on=bool(on.value))
+    def reserve_vram(self,reserve_mib):
+        if not getattr(self,'has_reserve_vram',False) or not self.p:return 0
+        return int(self.lib.nc_reserve_vram(self.p,int(reserve_mib)))
+    def generate_batch(self, prompts, max_tokens=64):
+        """Run up to 4 prompts concurrently on native continuous-batching slots (greedy)."""
+        if not getattr(self, 'has_slots', False):
+            raise RuntimeError('Rebuild Nemo runtime for continuous batching')
+        ns = min(4, len(prompts))
+        if ns <= 0:
+            return []
+        self.check(self.lib.nc_set_slots(self.p, ns))
+        id_lists = [self.encode(p) if isinstance(p, str) else list(p) for p in prompts[:ns]]
+        cur = [0] * ns
+        for s, ids in enumerate(id_lists):
+            arr = (c.c_int * len(ids))(*ids)
+            cur[s] = self.check(self.lib.nc_slot_prefill(self.p, s, arr, len(ids)))
+        outs = [[t] for t in cur]
+        done = [cur[s] == 2 for s in range(ns)]
+        for _ in range(max(0, max_tokens - 1)):
+            live = [s for s in range(ns) if not done[s]]
+            if not live:
+                break
+            sa = (c.c_int * len(live))(*live)
+            ta = (c.c_int * len(live))(*[cur[s] for s in live])
+            ba = (c.c_int * len(live))()
+            self.check(self.lib.nc_slot_step_batch(self.p, sa, ta, len(live), ba, None))
+            for idx, s in enumerate(live):
+                nxt = int(ba[idx])
+                cur[s] = nxt
+                outs[s].append(nxt)
+                if nxt == 2:
+                    done[s] = True
+        self.check(self.lib.nc_set_slots(self.p, 1))
+        return outs
     def check(self,r):
         if r<0:raise RuntimeError(self.lib.nc_error().decode())
         return r
@@ -656,10 +753,11 @@ class Decoder:
         jobs={}
         parallel=self.worker_count and not gpu_filter and not gpu_rank and temp>0 and 1<k<262144 and repeat_n>0
         logits=np.empty(262144,dtype='f4')
+        spec_on = bool(self.draft or getattr(self,'dmtp_active',False))
         width=self.width
-        verify_max=getattr(self,'verify_max',min(4,width)) if self.draft else 0
-        vmax=max(4,verify_max) if self.draft else 4
-        batch_logits=np.empty((vmax,262144),dtype='f4') if sampled and not gpu_filter and not gpu_rank and self.draft else None
+        verify_max=getattr(self,'verify_max',min(4,width)) if spec_on else 0
+        vmax=max(4,verify_max) if spec_on else 4
+        batch_logits=np.empty((vmax,262144),dtype='f4') if sampled and not gpu_filter and not gpu_rank and spec_on else None
         if gpu_rank:
             rank_ids=np.empty((vmax,32),dtype='i4')
             rank_vals=np.empty((vmax,32),dtype='f4')
@@ -735,11 +833,12 @@ class Decoder:
         elib=getattr(self,'exec_lib',self.lib)
         ectx=getattr(self,'exec_ctx',self.p)
         committed=list(ids[:j])
-        use_suffix=(self.draft and not getattr(self,'calibrating',False)
-                    and os.getenv('WIZZA_NEMO_SUFFIX_CHAIN','0').lower() in ('1','true','on','yes'))
+        use_suffix=(spec_on and not getattr(self,'calibrating',False)
+                    and (getattr(self,'dmtp_active',False) and not self.draft
+                         or os.getenv('WIZZA_NEMO_SUFFIX_CHAIN','0').lower() in ('1','true','on','yes')))
         strict_suffix=(self.draft and not calibrating and os.getenv('WIZZA_NEMO_SUFFIX_CHAIN',
                        'strict' if policy else '0')=='strict')
-        suffix_lookup=NemoSuffixLookup(min_match=9 if strict_suffix else 3) if use_suffix or strict_suffix else None
+        suffix_lookup=NemoSuffixLookup(min_match=9 if strict_suffix else (4 if (getattr(self,'dmtp_active',False) and not self.draft) else 3)) if use_suffix or strict_suffix else None
         if suffix_lookup is not None:
             suffix_lookup.seed(ids)
         self.ttft=0.
@@ -929,7 +1028,7 @@ class Decoder:
             if len(ids)+len(out)>=self.context or (limit is not None and len(out)>=limit):break
             if verifying:continue
             pos=len(ids)+len(out)-1
-            if self.draft and not pending:
+            if spec_on and not pending:
                 room=min(2048 if pos<2048 else self.context,self.context)-pos
                 if limit is not None:room=min(room,limit-len(out))
                 if room<2:
@@ -949,6 +1048,19 @@ class Decoder:
                             self.offered+=n
                             queued=list(suf)
                             from_suffix=True
+                    if not queued and getattr(self,'dmtp_active',False) and not self.draft:
+                        max_d=min(5,min(self.window,room-1))
+                        n=self.check(self.lib.nc_dmtp_propose(self.p,tok,proposal,max_d))
+                        from_mtp=True
+                        self.mtp_tried+=n
+                        self.current_window=n
+                        self.windows[min(n,self.max_draft)]+=1
+                        if not n:
+                            committed.append(tok)
+                            tok=direct_step(tok)
+                            continue
+                        self.offered+=n
+                        queued=proposal[:n]
                     if not queued:
                         if pacer and not pacer.allow():
                             self.draft_paused+=1

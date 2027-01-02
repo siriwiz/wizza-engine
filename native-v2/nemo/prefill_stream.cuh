@@ -47,11 +47,12 @@ __global__ void pf_count_sort_and_probe(
 }
 
 __global__ void pf_invalidate_tail(Bank b, int start_slot, int count) {
-    int i = threadIdx.x;
     int perm = b.spare ? b.fixed : b.count;
-    if (i < count && start_slot + i < perm) {
-        b.keys[start_slot + i] = -1;
-        b.age[start_slot + i] = 0;
+    for (int i = threadIdx.x; i < count; i += blockDim.x) {
+        if (start_slot + i < perm) {
+            b.keys[start_slot + i] = -1;
+            b.age[start_slot + i] = 0;
+        }
     }
 }
 
@@ -318,11 +319,27 @@ __global__ void pf_act_quant_compact_w(float *up_h, Act *qout, int n_rows, int w
     else *p = y;
 }
 
+static inline bool uses_pf_act(const W &w) {
+    return w.type != 0 && w.type != 1 && w.type != 30;
+}
+
 static inline bool can_pf_dense_tc(const W &w, bool has_tc) {
-    if (w.type == 0) return true;
-    return has_tc && (w.n & 31) == 0 && (!w.tiled || w.type == 8 || (w.m & 31) == 0) &&
-           (w.type == 8 || w.type == 12 || w.type == 13 || w.type == 14) &&
-           ((w.type == 8) || (w.n & 255) == 0);
+    (void)has_tc;
+    if (w.type == 0 || w.type == 1 || w.type == 30) return true;
+    if ((w.n & 31) != 0) return false;
+    if (w.tiled) {
+        return (w.type == 8) ||
+               ((w.m & 31) == 0 && (w.n & 255) == 0 &&
+                (w.type == 12 || w.type == 13 || w.type == 14));
+    }
+    switch (w.type) {
+    case 2: case 8: case 20:
+        return true;
+    case 12: case 13: case 14: case 16: case 17: case 19: case 22: case 23:
+        return (w.n & 255) == 0;
+    default:
+        return false;
+    }
 }
 
 static inline void launch_pf_dense(
@@ -334,22 +351,60 @@ static inline void launch_pf_dense(
         dense_f32_compact<<<g, 256, 0, s>>>(w, x, x_stride, n_tok, y, y_stride);
         return;
     }
-    (void)has_tc;
+    if (w.type == 1 || w.type == 30) {
+        dim3 g((w.m + 7) / 8, (n_tok + 15) / 16);
+        if (w.type == 1) dense_fp16_bf16_compact<1><<<g, 256, 0, s>>>(w, x, x_stride, n_tok, y, y_stride);
+        else dense_fp16_bf16_compact<30><<<g, 256, 0, s>>>(w, x, x_stride, n_tok, y, y_stride);
+        return;
+    }
     int ng_act = w.n >> 5;
-    dim3 g((w.m + 31) / 32, (n_tok + 63) / 64);
-    if (w.tiled) {
-        switch (w.type) {
-        case 8:  dense_tc_compact_tiled<8><<<g, 128, 0, s>>>(w, act, ng_act, n_tok, y, y_stride); return;
-        case 12: dense_tc_compact_tiled<12><<<g, 128, 0, s>>>(w, act, ng_act, n_tok, y, y_stride); return;
-        case 13: dense_tc_compact_tiled<13><<<g, 128, 0, s>>>(w, act, ng_act, n_tok, y, y_stride); return;
-        case 14: dense_tc_compact_tiled<14><<<g, 128, 0, s>>>(w, act, ng_act, n_tok, y, y_stride); return;
+    if (has_tc) {
+        dim3 g((w.m + 31) / 32, (n_tok + 63) / 64);
+        if (w.tiled) {
+            switch (w.type) {
+            case 8:  dense_tc_compact_tiled<8><<<g, 128, 0, s>>>(w, act, ng_act, n_tok, y, y_stride); return;
+            case 12: dense_tc_compact_tiled<12><<<g, 128, 0, s>>>(w, act, ng_act, n_tok, y, y_stride); return;
+            case 13: dense_tc_compact_tiled<13><<<g, 128, 0, s>>>(w, act, ng_act, n_tok, y, y_stride); return;
+            case 14: dense_tc_compact_tiled<14><<<g, 128, 0, s>>>(w, act, ng_act, n_tok, y, y_stride); return;
+            }
+        } else {
+            switch (w.type) {
+            case 2:  dense_tc_compact_plain<2><<<g, 128, 0, s>>>(w, act, ng_act, n_tok, y, y_stride); return;
+            case 8:  dense_tc_compact_plain<8><<<g, 128, 0, s>>>(w, act, ng_act, n_tok, y, y_stride); return;
+            case 12: dense_tc_compact_plain<12><<<g, 128, 0, s>>>(w, act, ng_act, n_tok, y, y_stride); return;
+            case 13: dense_tc_compact_plain<13><<<g, 128, 0, s>>>(w, act, ng_act, n_tok, y, y_stride); return;
+            case 14: dense_tc_compact_plain<14><<<g, 128, 0, s>>>(w, act, ng_act, n_tok, y, y_stride); return;
+            case 16: dense_tc_compact_plain<16><<<g, 128, 0, s>>>(w, act, ng_act, n_tok, y, y_stride); return;
+            case 17: dense_tc_compact_plain<17><<<g, 128, 0, s>>>(w, act, ng_act, n_tok, y, y_stride); return;
+            case 19: dense_tc_compact_plain<19><<<g, 128, 0, s>>>(w, act, ng_act, n_tok, y, y_stride); return;
+            case 20: dense_tc_compact_plain<20><<<g, 128, 0, s>>>(w, act, ng_act, n_tok, y, y_stride); return;
+            case 22: dense_tc_compact_plain<22><<<g, 128, 0, s>>>(w, act, ng_act, n_tok, y, y_stride); return;
+            case 23: dense_tc_compact_plain<23><<<g, 128, 0, s>>>(w, act, ng_act, n_tok, y, y_stride); return;
+            }
         }
     } else {
-        switch (w.type) {
-        case 8:  dense_tc_compact_plain<8><<<g, 128, 0, s>>>(w, act, ng_act, n_tok, y, y_stride); return;
-        case 12: dense_tc_compact_plain<12><<<g, 128, 0, s>>>(w, act, ng_act, n_tok, y, y_stride); return;
-        case 13: dense_tc_compact_plain<13><<<g, 128, 0, s>>>(w, act, ng_act, n_tok, y, y_stride); return;
-        case 14: dense_tc_compact_plain<14><<<g, 128, 0, s>>>(w, act, ng_act, n_tok, y, y_stride); return;
+        dim3 g((w.m + 7) / 8, (n_tok + 15) / 16);
+        if (w.tiled) {
+            switch (w.type) {
+            case 8:  dense_dp4a_compact_tiled<8><<<g, 256, 0, s>>>(w, act, ng_act, n_tok, y, y_stride); return;
+            case 12: dense_dp4a_compact_tiled<12><<<g, 256, 0, s>>>(w, act, ng_act, n_tok, y, y_stride); return;
+            case 13: dense_dp4a_compact_tiled<13><<<g, 256, 0, s>>>(w, act, ng_act, n_tok, y, y_stride); return;
+            case 14: dense_dp4a_compact_tiled<14><<<g, 256, 0, s>>>(w, act, ng_act, n_tok, y, y_stride); return;
+            }
+        } else {
+            switch (w.type) {
+            case 2:  dense_dp4a_compact_plain<2><<<g, 256, 0, s>>>(w, act, ng_act, n_tok, y, y_stride); return;
+            case 8:  dense_dp4a_compact_plain<8><<<g, 256, 0, s>>>(w, act, ng_act, n_tok, y, y_stride); return;
+            case 12: dense_dp4a_compact_plain<12><<<g, 256, 0, s>>>(w, act, ng_act, n_tok, y, y_stride); return;
+            case 13: dense_dp4a_compact_plain<13><<<g, 256, 0, s>>>(w, act, ng_act, n_tok, y, y_stride); return;
+            case 14: dense_dp4a_compact_plain<14><<<g, 256, 0, s>>>(w, act, ng_act, n_tok, y, y_stride); return;
+            case 16: dense_dp4a_compact_plain<16><<<g, 256, 0, s>>>(w, act, ng_act, n_tok, y, y_stride); return;
+            case 17: dense_dp4a_compact_plain<17><<<g, 256, 0, s>>>(w, act, ng_act, n_tok, y, y_stride); return;
+            case 19: dense_dp4a_compact_plain<19><<<g, 256, 0, s>>>(w, act, ng_act, n_tok, y, y_stride); return;
+            case 20: dense_dp4a_compact_plain<20><<<g, 256, 0, s>>>(w, act, ng_act, n_tok, y, y_stride); return;
+            case 22: dense_dp4a_compact_plain<22><<<g, 256, 0, s>>>(w, act, ng_act, n_tok, y, y_stride); return;
+            case 23: dense_dp4a_compact_plain<23><<<g, 256, 0, s>>>(w, act, ng_act, n_tok, y, y_stride); return;
+            }
         }
     }
 }
@@ -379,4 +434,90 @@ __global__ void pf_publish(Bank b, PfFill fill, int limit, int epoch) {
     if(slot>=limit || fill.key[slot]<0) return;
     b.keys[slot]=fill.key[slot];
     b.age[slot]=epoch+1;
+}
+
+// 16-query tiled DSA indexer scoring: loads each Q8_0/Q4_0 KV row ONCE per 16 queries (16x less DRAM traffic!).
+// Bit-exact with score_q8 / score_q4. Grid: (256, 1, (sn + 15) / 16), block: 256 (8 warps).
+__global__ void score_q8_tile16(const byte_t *__restrict__ kv, const float *__restrict__ q,
+                                const float *__restrict__ w, float *__restrict__ s,
+                                const int *__restrict__ step, int sn, int ctx) {
+    __shared__ float sq[16][512];
+    __shared__ float sw[16][4];
+    __shared__ int sstep[16];
+    const int q_base = blockIdx.z * 16;
+    const int cur_q = min(16, sn - q_base);
+    if (cur_q <= 0) return;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    for (int idx = tid; idx < cur_q * 512; idx += 256)
+        sq[idx >> 9][idx & 511] = q[size_t(q_base + (idx >> 9)) * P + (idx & 511)];
+    if (tid < cur_q * 4)
+        sw[tid >> 2][tid & 3] = w[size_t(q_base + (tid >> 2)) * P + (tid & 3)];
+    if (tid < cur_q)
+        sstep[tid] = step[q_base + tid];
+    __syncthreads();
+    int max_step = sstep[0];
+    for (int qr = 1; qr < cur_q; ++qr) max_step = max(max_step, sstep[qr]);
+    for (int t = blockIdx.x * 8 + warp; t <= max_step; t += gridDim.x * 8) {
+        const byte_t *row = kv + size_t(t) * TARGET_KV_Q8_BYTES;
+        const half *sc = reinterpret_cast<const half *>(row + 640);
+        float k_idx[4];
+#pragma unroll
+        for (int g = 0; g < 4; ++g)
+            k_idx[g] = float(int8_t(row[512 + g * 32 + lane])) * float(sc[16 + g]);
+        for (int qr = 0; qr < cur_q; ++qr) {
+            if (t > sstep[qr]) continue;
+            float r = 0.f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float x = 0.f;
+#pragma unroll
+                for (int g = 0; g < 4; ++g) x = fmaf(sq[qr][128 * j + g * 32 + lane], k_idx[g], x);
+                r += fmaxf(0.f, sum(x)) * sw[qr][j];
+            }
+            if (!lane) s[size_t(q_base + qr) * ctx + t] = r;
+        }
+    }
+}
+
+__global__ void score_q4_tile16(const byte_t *__restrict__ kv, const float *__restrict__ q,
+                                const float *__restrict__ w, float *__restrict__ s,
+                                const int *__restrict__ step, int sn, int ctx) {
+    __shared__ float sq[16][512];
+    __shared__ float sw[16][4];
+    __shared__ int sstep[16];
+    const int q_base = blockIdx.z * 16;
+    const int cur_q = min(16, sn - q_base);
+    if (cur_q <= 0) return;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    for (int idx = tid; idx < cur_q * 512; idx += 256)
+        sq[idx >> 9][idx & 511] = q[size_t(q_base + (idx >> 9)) * P + (idx & 511)];
+    if (tid < cur_q * 4)
+        sw[tid >> 2][tid & 3] = w[size_t(q_base + (tid >> 2)) * P + (tid & 3)];
+    if (tid < cur_q)
+        sstep[tid] = step[q_base + tid];
+    __syncthreads();
+    int max_step = sstep[0];
+    for (int qr = 1; qr < cur_q; ++qr) max_step = max(max_step, sstep[qr]);
+    for (int t = blockIdx.x * 8 + warp; t <= max_step; t += gridDim.x * 8) {
+        const byte_t *row = kv + size_t(t) * TARGET_KV_Q4_BYTES;
+        const half *sc = reinterpret_cast<const half *>(row + 320);
+        float k_idx[4];
+#pragma unroll
+        for (int g = 0; g < 4; ++g)
+            k_idx[g] = float(q4_get(row + 256, g * 32 + lane)) * float(sc[16 + g]);
+        for (int qr = 0; qr < cur_q; ++qr) {
+            if (t > sstep[qr]) continue;
+            float r = 0.f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float x = 0.f;
+#pragma unroll
+                for (int g = 0; g < 4; ++g) x = fmaf(sq[qr][128 * j + g * 32 + lane], k_idx[g], x);
+                r += fmaxf(0.f, sum(x)) * sw[qr][j];
+            }
+            if (!lane) s[size_t(q_base + qr) * ctx + t] = r;
+        }
+    }
 }

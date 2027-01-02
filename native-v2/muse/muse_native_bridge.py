@@ -14,10 +14,11 @@ import time
 import uuid
 
 from wizza_engine import EngineError
-from wizza_native_display import event, record_request, request_start
+from wizza_native_display import event, record_request, request_start, tune_summary
 from wizza_model_logger import get_model_logger
 from wizza_native_runtime import format_observer_telemetry, short_sha256
 from muse_native_decoder import MuseDecoder, format_muse_chat
+from muse_tune import select as select_muse
 
 _ATEM_CALL_RE = re.compile(
     r'<atem:invoke\s+name="([^"]+)"\s*>(.*?)</atem:invoke>', re.S
@@ -75,23 +76,23 @@ class NativeMuse:
             if self.loaded:
                 return
             target = self.cfg.get("muse_target")
-            draft = self.cfg.get("muse_draft")
             if not target:
                 raise EngineError("Missing muse_target GGUF path")
-            draft_win_env = os.getenv("WIZZA_MUSE_DRAFT_WINDOW", "").strip()
-            fixed_win = int(draft_win_env) if draft_win_env.isdigit() else None
-            self.decoder = MuseDecoder(
-                target, self.max_context, draft=draft, draft_window=fixed_win,
-                extra_env=self.cfg.get("env"),
-            )
+            self.decoder, self.tuning = select_muse(self.cfg, self.max_context)
             dec = self.decoder
             if dec.has_draft:
-                d_name = Path(draft).name if draft else "DFlash2"
+                draft = str(dec.draft) if getattr(dec, "draft", None) else self.cfg.get("muse_draft")
+                self.cfg["muse_draft"] = draft
+                fixed_win = getattr(dec, "draft_window", None)
                 win_s = f"fixed {fixed_win}" if fixed_win else f"adaptive 3..{dec.max_draft}"
                 label = f"Wizza Muse CUDA · DFlash2 ({win_s})"
             else:
+                draft = None
+                self.cfg["muse_draft"] = None
                 label = "Wizza Muse CUDA · Direct"
             self.cfg["drafter_label"] = label
+            tune_summary(label, self.tuning)
+            self.logger.info("tune_selected", **self.tuning)
             spill_s = f" · {dec.resident_layers}/{dec.n_layer} GPU resident"
             if dec.spilled_layers:
                 spill_s += f" · {dec.spilled_layers} spilled"
@@ -113,6 +114,7 @@ class NativeMuse:
             self.data = dict(
                 layer_types=dec.layer_types, sliding_window=dec.n_swa,
                 muse_runtime="wizza-muse-1",
+                muse_tuning=self.tuning,
                 uses_llamacpp=False,
                 native_muse=True,
                 draft_enabled=dec.has_draft,

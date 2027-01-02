@@ -15,7 +15,7 @@
 .pref-rail label{display:flex;align-items:center;gap:7px;font-size:12px;border-radius:9px;border:1px solid var(--edge);padding:7px 9px;color:var(--quiet);margin:0 2px 15px}
 #view-preferences .pref-rail input{background:none;border:0;box-shadow:none;color:var(--ink);width:100%;min-width:0;outline:none;padding:0}
 .pref-rail label:focus-within{border-color:var(--quiet)}
-.pref-rail nav{border:0;padding:0;display:flex;flex-direction:column;gap:3px;overflow:auto;min-height:0}
+.pref-rail nav{border:0;padding:0;display:flex;flex-direction:column;gap:3px;overflow-y:auto;overflow-x:hidden;min-height:0;min-width:0}
 #view-preferences .pref-rail button{gap:10px;font-size:12.5px;justify-content:flex-start;color:var(--sub);font-weight:480}
 #view-preferences .pref-rail [aria-current=page]{background:var(--hover);color:var(--ink);font-weight:550}
 #pref-back{margin-top:auto}
@@ -23,8 +23,8 @@
 #pref-endpoint label{font-size:12px;color:var(--sub);display:grid;gap:5px;min-width:0}
 #view-preferences #pref-endpoint input{width:100%;min-width:0;font:12px/1.6 var(--mono);padding:8px 11px;border-radius:8px;color:var(--ink);background:var(--panel);border:1px solid var(--line)}
 #pref-endpoint p{order:1}
-.pref-scroll{overflow-y:auto;overscroll-behavior:contain;scrollbar-gutter:stable;min-width:0;scrollbar-width:thin}
-.pref-main{width:min(100%,824px);padding:38px clamp(20px,4cqw,54px) 52px;margin:auto}
+.pref-scroll{overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;scrollbar-gutter:stable;min-width:0;scrollbar-width:thin}
+.pref-main{min-width:0;width:min(100%,824px);padding:38px clamp(20px,4cqw,54px) 52px;margin:auto}
 #view-preferences h2{font-size:25px;font-weight:620;letter-spacing:-.75px}
 #view-preferences h3{font-size:14px;font-weight:570;margin:28px 0 11px}
 #view-preferences p{color:var(--quiet);font-size:12px;line-height:1.6;overflow-wrap:anywhere}
@@ -48,8 +48,8 @@
 .pref-row>div:first-child{min-width:0;flex:1}
 .pref-buttons,.pref-choice{display:flex;flex-wrap:wrap;gap:5px}
 .pref-choice{padding:3px;background:var(--panel);border:1px solid var(--line);border-radius:10px;gap:2px}
-#view-preferences .pref-choice button{font-size:12px;color:var(--sub);padding:5px 10px;border-radius:7px}
-#view-preferences .pref-choice button[aria-pressed=true]{background:var(--hover);font-weight:550;color:var(--ink)}
+#view-preferences .pref-choice button{font-size:12px;font-weight:520;color:var(--sub);padding:5px 10px;border-radius:7px}
+#view-preferences .pref-choice button[aria-pressed=true]{background:var(--hover);color:var(--ink)}
 #view-preferences .pref-action{font-size:12px;border:1px solid var(--edge);padding:7px 10px}
 #view-preferences input[type=checkbox]{appearance:none;position:relative;flex:none;width:31px;height:18px;border-radius:10px;margin:0;padding:0;border:none;cursor:pointer;background:var(--edge)}
 #view-preferences input[type=checkbox]:before{content:'';position:absolute;background:var(--surface);border-radius:50%;width:14px;height:14px;left:2px;top:2px}
@@ -64,11 +64,12 @@
 :root[data-chat-text="17"] #messageList .msg-body{font-size:17px}
 @container desk (max-width:845px){
   #workspace main>#view-preferences.active{grid-template-columns:1fr;grid-template-rows:auto minmax(0,1fr)}
-  .pref-rail{display:grid;grid-template-columns:auto 1fr auto;align-items:center;gap:10px;padding:14px;border:0;border-bottom:1px solid var(--line)}
+  .pref-rail{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:10px;padding:14px;border:0;border-bottom:1px solid var(--line)}
   .pref-rail label{margin:0;max-width:240px}
   #view-preferences .pref-rail h1{margin:0 6px}
   #view-preferences .pref-rail nav button{width:auto;flex:none}
-  .pref-rail nav{grid-row:2;grid-column:1/-1;flex-direction:row;overflow:auto}
+  .pref-rail nav{grid-row:2;grid-column:1/-1;flex-flow:row wrap;overflow:visible}
+  #view-preferences .pref-rail nav button[data-section]{padding:7px 9px;gap:6px;font-weight:520}
   .pref-main{padding:20px}
 }
 @container desk (max-width:630px){

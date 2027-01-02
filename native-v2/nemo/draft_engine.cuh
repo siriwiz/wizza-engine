@@ -8,7 +8,7 @@ int *candidates = nullptr, *draft_map = nullptr;
 cudaGraphExec_t drafter[MAX_DRAFT]{}, commits[B]{};
 int capacity(int i) { return i == 4 ? ctx : 4096; }
 
-void inject_prefix(int n) {
+void inject_prefix(int n, bool skip_sliding = false) {
     int saved=lanes;
     lanes=n;
     if(mtp_prev) mtp_projection(false);
@@ -18,7 +18,7 @@ void inject_prefix(int n) {
     scatter_taps<<<dim3(60,n),256,0,stream>>>(taps,x);
     mm("fc",x,kv);
     DraftKV matrices{};
-    bool fused=true;
+    bool fused=!skip_sliding;
     for(int i=0;i<5;i++) {
         prefix="d.blk."+to_string(i)+".";
         matrices.w[2*i]=wt("attn_k.weight");
@@ -48,6 +48,7 @@ void inject_prefix(int n) {
         }
     }
     for(int i=0;i<5;i++) {
+        if(skip_sliding && i<4) continue;
         prefix="d.blk."+to_string(i)+".";
         float *k=kv+(fused ? 2048*i:0);
         if(!fused) {

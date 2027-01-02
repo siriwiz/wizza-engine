@@ -3,9 +3,12 @@
 // 100% Wizza-owned clean-room CUDA. Verifies actual bidirectional P2P transfer + checksum
 // + measured GB/s bandwidth before admitting a peer GPU (prevents PHB/ACS silent faults!).
 #include <cuda_runtime.h>
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <utility>
 #include <vector>
 
 namespace wizza {
@@ -222,6 +225,154 @@ struct PeerExpertPool {
     }
 
     ~PeerExpertPool() { release(); }
+};
+
+struct PcieLinkMetrics {
+    int device_ord = -1;
+    double h2d_gbps = 0.0;
+    double d2h_latency_us = 0.0;
+    int sm_count = 0;
+    int cc_major = 0;
+    int cc_minor = 0;
+    size_t vram_total = 0;
+};
+
+// Measures real pinned 64 MiB H2D bandwidth and 4 KiB D2H round-trip latency for --peer-auto.
+inline PcieLinkMetrics probe_pcie_link(int dev_ord) {
+    PcieLinkMetrics m{};
+    m.device_ord = dev_ord;
+    int prev = 0;
+    cudaGetDevice(&prev);
+    if (cudaSetDevice(dev_ord) != cudaSuccess) { cudaGetLastError(); return m; }
+    cudaDeviceGetAttribute(&m.sm_count, cudaDevAttrMultiProcessorCount, dev_ord);
+    cudaDeviceGetAttribute(&m.cc_major, cudaDevAttrComputeCapabilityMajor, dev_ord);
+    cudaDeviceGetAttribute(&m.cc_minor, cudaDevAttrComputeCapabilityMinor, dev_ord);
+    size_t free_b = 0;
+    cudaMemGetInfo(&free_b, &m.vram_total);
+
+    constexpr size_t kBulk = 64ull << 20;
+    constexpr size_t kLat = 4096;
+    void *h_buf = nullptr, *d_buf = nullptr;
+    if (cudaMallocHost(&h_buf, kBulk) == cudaSuccess && cudaMalloc(&d_buf, kBulk) == cudaSuccess) {
+        std::memset(h_buf, 0x5A, kBulk);
+        cudaMemcpy(d_buf, h_buf, kBulk, cudaMemcpyHostToDevice);
+        cudaDeviceSynchronize();
+        auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < 4; ++i) cudaMemcpy(d_buf, h_buf, kBulk, cudaMemcpyHostToDevice);
+        cudaDeviceSynchronize();
+        double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        if (sec > 0.0) m.h2d_gbps = (double(kBulk) * 4.0) / (sec * 1e9);
+
+        cudaMemcpy(h_buf, d_buf, kLat, cudaMemcpyDeviceToHost);
+        cudaDeviceSynchronize();
+        auto l0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < 64; ++i) cudaMemcpy(h_buf, d_buf, kLat, cudaMemcpyDeviceToHost);
+        cudaDeviceSynchronize();
+        double lsec = std::chrono::duration<double>(std::chrono::steady_clock::now() - l0).count();
+        m.d2h_latency_us = (lsec * 1e6) / 64.0;
+    }
+    if (d_buf) cudaFree(d_buf);
+    if (h_buf) cudaFreeHost(h_buf);
+    cudaGetLastError();
+    cudaSetDevice(prev);
+    return m;
+}
+
+// Auto-swaps (primary, peer) when cards share SM/VRAM within 5% and peer link is >=1.4x faster
+// with latency at most 10% worse (e.g. M.2 PCIe 4.0 x4 vs Thunderbolt PCIe 3.0 x4).
+inline std::pair<int, int> select_primary_gpu(int dev0, int dev1) {
+    auto a = probe_pcie_link(dev0);
+    auto b = probe_pcie_link(dev1);
+    const bool same_cc = (a.cc_major == b.cc_major && a.cc_minor == b.cc_minor && a.sm_count == b.sm_count);
+    const size_t max_v = std::max(a.vram_total, b.vram_total);
+    const size_t min_v = std::min(a.vram_total, b.vram_total);
+    const bool same_vram = max_v > 0 && double(min_v) >= 0.95 * double(max_v);
+    if (same_cc && same_vram && a.h2d_gbps > 0.0 && b.h2d_gbps >= 1.4 * a.h2d_gbps &&
+        b.d2h_latency_us <= 1.1 * a.d2h_latency_us) {
+        return {dev1, dev0};
+    }
+    return {dev0, dev1};
+}
+
+// Disjoint expert ownership planner for 2-GPU EP-2 or Peer-Pool (guarantees zero duplicate slots).
+struct PeerDisjointPlan {
+    int n_layers = 0;
+    int n_experts = 0;
+    std::vector<uint8_t> owner; // [n_layers * n_experts] -> 0 primary, 1 peer, 255 host/dynamic
+    size_t bytes[2] = {0, 0};
+    int count[2] = {0, 0};
+
+    static PeerDisjointPlan plan_peer_pool(int n_layers, int n_experts,
+                                           const std::vector<size_t> &layer_exp_bytes,
+                                           const std::vector<float> &heat_prior,
+                                           size_t peer_cap_bytes) {
+        PeerDisjointPlan p;
+        p.n_layers = n_layers;
+        p.n_experts = n_experts;
+        p.owner.assign(size_t(n_layers) * size_t(n_experts), 255);
+        struct Pair { int l, e; float h; size_t sz; };
+        std::vector<Pair> ranked;
+        ranked.reserve(size_t(n_layers) * size_t(n_experts));
+        for (int l = 0; l < n_layers; ++l) {
+            size_t sz = (l < int(layer_exp_bytes.size())) ? layer_exp_bytes[l] : 0;
+            if (!sz) continue;
+            for (int e = 0; e < n_experts; ++e) {
+                size_t idx = size_t(l) * size_t(n_experts) + size_t(e);
+                float h = (idx < heat_prior.size()) ? heat_prior[idx] : 1.0f;
+                ranked.push_back({l, e, h, sz});
+            }
+        }
+        std::stable_sort(ranked.begin(), ranked.end(), [](const Pair &a, const Pair &b) {
+            return a.h > b.h;
+        });
+        for (const auto &it : ranked) {
+            if (p.bytes[1] + it.sz > peer_cap_bytes) continue;
+            p.owner[size_t(it.l) * size_t(n_experts) + size_t(it.e)] = 1;
+            p.bytes[1] += it.sz;
+            ++p.count[1];
+        }
+        return p;
+    }
+
+    static PeerDisjointPlan plan_ep2_balanced(int n_layers, int n_experts,
+                                              const std::vector<size_t> &layer_exp_bytes,
+                                              const std::vector<float> &heat_prior,
+                                              const size_t cap_bytes[2], double target_share0 = 0.5) {
+        PeerDisjointPlan p;
+        p.n_layers = n_layers;
+        p.n_experts = n_experts;
+        p.owner.assign(size_t(n_layers) * size_t(n_experts), 255);
+        double w0 = std::max(0.05, std::min(0.95, target_share0));
+        double w1 = 1.0 - w0;
+        double load[2] = {0.0, 0.0};
+        for (int l = 0; l < n_layers; ++l) {
+            size_t sz = (l < int(layer_exp_bytes.size())) ? layer_exp_bytes[l] : 0;
+            if (!sz) continue;
+            std::vector<int> ord(n_experts);
+            for (int e = 0; e < n_experts; ++e) ord[e] = e;
+            std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) {
+                float ha = heat_prior.size() > size_t(l) * n_experts + a ? heat_prior[size_t(l) * n_experts + a] : 1.0f;
+                float hb = heat_prior.size() > size_t(l) * n_experts + b ? heat_prior[size_t(l) * n_experts + b] : 1.0f;
+                return ha > hb;
+            });
+            for (int e : ord) {
+                size_t idx = size_t(l) * size_t(n_experts) + size_t(e);
+                float h = heat_prior.size() > idx ? heat_prior[idx] : 1.0f;
+                bool fit0 = (p.bytes[0] + sz <= cap_bytes[0]);
+                bool fit1 = (p.bytes[1] + sz <= cap_bytes[1]);
+                if (!fit0 && !fit1) continue;
+                int dst = 0;
+                if (fit0 && !fit1) dst = 0;
+                else if (!fit0 && fit1) dst = 1;
+                else dst = (load[0] / w0 <= load[1] / w1) ? 0 : 1;
+                p.owner[idx] = uint8_t(dst);
+                p.bytes[dst] += sz;
+                load[dst] += double(h);
+                ++p.count[dst];
+            }
+        }
+        return p;
+    }
 };
 
 } // namespace core_v3

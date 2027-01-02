@@ -54,9 +54,22 @@ __global__ void embed_decode_norm(const byte_t *staged_rows, int ty, int n_embd,
     }
 }
 
+__device__ __forceinline__ uint8_t pf8_cvt1_byte(float v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    uint16_t r;
+    asm volatile("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(r) : "f"(0.f), "f"(v));
+    return uint8_t(r & 0xffu);
+#else
+    (void)v;
+    return 0;
+#endif
+}
+
 __global__ void rms_norm_quant(const float *x, const float *weight, float *y_fp, Act *y_q,
-                               int n_embd, float eps, int write_fp) {
+                               int n_embd, float eps, int write_fp,
+                               uint8_t *y_fp8 = nullptr, float *y_fp8_sc = nullptr) {
     __shared__ float sh_ss[8];
+    __shared__ float sh_am[8];
     int t = blockIdx.x, tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
     const float *xr = x + size_t(t) * P;
     float *yr = y_fp ? (y_fp + size_t(t) * P) : nullptr;
@@ -80,23 +93,50 @@ __global__ void rms_norm_quant(const float *x, const float *weight, float *y_fp,
     }
     __syncthreads();
     float rstd = sh_ss[0];
+    float am = 0.f;
 #pragma unroll
     for (int k = 0; k < 26; ++k) {
         int i = k * 256 + tid;
         if (i < n_embd) {
             float v = vals[k] * rstd * (weight ? weight[i] : 1.f);
+            vals[k] = v;
             if (write_fp && yr) yr[i] = v;
+            if (y_fp8) am = fmaxf(am, fabsf(v));
             quant_warp_write(v, qr + size_t(i >> 5) * ACT_T_STRIDE, lane);
+        }
+    }
+    if (y_fp8 && y_fp8_sc) {
+        am = mx(am);
+        if (!lane) sh_am[wid] = am;
+        __syncthreads();
+        if (wid == 0) {
+            float m = (lane < 8) ? sh_am[lane] : 0.f;
+            m = mx(m);
+            if (!lane) {
+                float sc = fmaxf(m * (1.f / 12.f), 1e-6f);
+                sh_am[0] = 1.f / sc;
+                y_fp8_sc[t] = sc;
+            }
+        }
+        __syncthreads();
+        float inv_s = sh_am[0];
+        uint8_t *dst8 = y_fp8 + size_t(t) * n_embd;
+#pragma unroll
+        for (int k = 0; k < 26; ++k) {
+            int i = k * 256 + tid;
+            if (i < n_embd) dst8[i] = pf8_cvt1_byte(vals[k] * inv_s);
         }
     }
 }
 
-// FUSED Post-Norm(1e-8) + Residual Add + (optional Tap Copy) + Next Pre-Norm(1e-5) + Act Quant!
+// FUSED Post-Norm(1e-8) + Residual Add + (optional Tap Copy) + Next Pre-Norm(1e-5) + Act Quant (+ optional FP8)!
 __global__ void fused_post_res_pre_quant(float *h, const float *sub_out, const float *post_w,
                                          const float *next_w, float *norm_fp, Act *norm_q,
                                          float *tap_dst, int tap_slot, int n_taps,
-                                         int n_embd, float post_eps, float pre_eps, int write_fp) {
+                                         int n_embd, float post_eps, float pre_eps, int write_fp,
+                                         uint8_t *y_fp8 = nullptr, float *y_fp8_sc = nullptr) {
     __shared__ float sh_ss[8];
+    __shared__ float sh_am[8];
     int t = blockIdx.x, tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
     float *hr = h + size_t(t) * P;
     const float *sr = sub_out + size_t(t) * P;
@@ -149,13 +189,38 @@ __global__ void fused_post_res_pre_quant(float *h, const float *sub_out, const f
     float rstd2 = sh_ss[0];
     float *yr = norm_fp ? (norm_fp + size_t(t) * P) : nullptr;
     Act *qr = norm_q + t;
+    float am = 0.f;
 #pragma unroll
     for (int k = 0; k < 26; ++k) {
         int i = k * 256 + tid;
         if (i < n_embd) {
             float v = h_new[k] * rstd2 * next_w[i];
+            h_new[k] = v;
             if (write_fp && yr) yr[i] = v;
+            if (y_fp8) am = fmaxf(am, fabsf(v));
             quant_warp_write(v, qr + size_t(i >> 5) * ACT_T_STRIDE, lane);
+        }
+    }
+    if (y_fp8 && y_fp8_sc) {
+        am = mx(am);
+        if (!lane) sh_am[wid] = am;
+        __syncthreads();
+        if (wid == 0) {
+            float m = (lane < 8) ? sh_am[lane] : 0.f;
+            m = mx(m);
+            if (!lane) {
+                float sc = fmaxf(m * (1.f / 12.f), 1e-6f);
+                sh_am[0] = 1.f / sc;
+                y_fp8_sc[t] = sc;
+            }
+        }
+        __syncthreads();
+        float inv_s = sh_am[0];
+        uint8_t *dst8 = y_fp8 + size_t(t) * n_embd;
+#pragma unroll
+        for (int k = 0; k < 26; ++k) {
+            int i = k * 256 + tid;
+            if (i < n_embd) dst8[i] = pf8_cvt1_byte(h_new[k] * inv_s);
         }
     }
 }
@@ -177,13 +242,33 @@ __global__ void fused_swiglu_quant(const float *gate, const float *up,
 // Supports BOTH flat SWA ring (`swa_ring > 0`) AND 4K-token paged Global KV (`swa_ring == 0`).
 // ============================================================================
 
+// Tree verification state stored at `d_pos` (offset 0=pos, offset 4=mode -> 100% backward compat!).
+// mode==0: causal chain, mode==1: legacy fixed tree, mode==2: programmable multi-depth 16-node tree.
+struct TreeState {
+    int pos;            // offset 0
+    int mode;           // offset 4
+    int n_nodes;        // 1..16
+    int depth[16];      // causal/RoPE depth of slot 0..15 (depth[0]==0)
+    uint16_t mask[16];  // bit s == 1 iff slot t attends to intra-batch slot s (s<=t, bit t set)
+    int path_len;       // 1..16 for compact_tree_path_kv
+    int path_slots[16]; // strictly increasing slots (path_slots[0]==0, path_slots[k]>=k)
+};
+static_assert(offsetof(TreeState, pos) == 0 && offsetof(TreeState, mode) == 4, "TreeState layout");
+
 // Tree verification packs the anchor and a 3-token chain into rows 0..3.
 // Rows 4..7 have depths 1,1,2,3. The 16-row variant adds 3,3,2 leaves.
 __host__ __device__ inline int leaf_depth(int row) {
     return row < 8 ? (row < 6 ? 1 : row-4) : (row < 11 ? 1 : row < 14 ? 2 : 3);
 }
 __device__ __forceinline__ int verify_depth(const int *state, int row) {
-    return state[1] && row >= 4 ? leaf_depth(row) : row;
+    if (state[1] == 0) return row;
+    if (state[1] == 1) return (row >= 4) ? leaf_depth(row) : row;
+    return reinterpret_cast<const TreeState *>(state)->depth[row];
+}
+__device__ __forceinline__ int tree_mask_nth_slot(uint16_t mask, int ord) {
+    uint32_t m = uint32_t(mask);
+    for (int k = 0; k < ord; ++k) m &= (m - 1u);
+    return __ffs(m) - 1;
 }
 __global__ void qk_norm_rope_store_target(float *q, const float *k_in, const float *v_in,
                                           const float *q_norm_w, const float *k_norm_w,
@@ -386,7 +471,12 @@ __global__ void gqa16_flash_split(const float *q,
         int n_cur = min(TILE_K, k_end - p0);
         if (ld_r < n_cur) {
             int p = p0 + ld_r;
-            if (p == pos) p = *d_pos + t;
+            if (d_pos[1] == 2 && p >= *d_pos) {
+                const uint16_t tmask = reinterpret_cast<const TreeState *>(d_pos)->mask[t];
+                p = *d_pos + tree_mask_nth_slot(tmask, p - *d_pos);
+            } else if (p == pos) {
+                p = *d_pos + t;
+            }
             if (swa_ring > 0) {
                 size_t off = (size_t(p % swa_ring) * 2 + kv) * 128 + ld_c;
                 *reinterpret_cast<uint4 *>(&sh_k[ld_r][ld_c]) = __ldg(reinterpret_cast<const uint4 *>(k_swa + off));
@@ -640,5 +730,80 @@ __global__ void gqa16_flash_prefill(const float *q, const float *gate,
         if (fp1) fp1[off_d] = v1;
         quant_warp_write(v0, out_q + size_t(h0 * 4 + d) * ACT_T_STRIDE + t, lane);
         quant_warp_write(v1, out_q + size_t(h1 * 4 + d) * ACT_T_STRIDE + t, lane);
+    }
+}
+
+// Single-launch GPU tree path compaction across ALL layers + tap_buf!
+// Grid: (n_layer + 1), Block: 256 threads.
+// Requires path_slots strictly increasing with path_slots[0]==0 -> path_slots[k] >= k (zero clobber!).
+__global__ void compact_tree_path_kv(
+    const TreeState *__restrict__ ts,
+    int n_layer, int swa_ring, int kv_width, int global_q8,
+    half *const *k_swa_all, half *const *v_swa_all,
+    half *const *const *k_pages_all, half *const *const *v_pages_all,
+    int8_t *const *const *k_q8_all, int8_t *const *const *v_q8_all,
+    half *const *const *k_sc_all, half *const *const *v_sc_all,
+    const int *__restrict__ swa_pat, float *__restrict__ tap_buf, int tap_stride) {
+    const int l = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int pos0 = ts->pos;
+    const int plen = ts->path_len;
+
+    if (l < n_layer) {
+        const int is_swa = swa_pat[l];
+        for (int k = 1; k < plen; ++k) {
+            const int src_slot = ts->path_slots[k];
+            if (src_slot != k) {
+                const int from = pos0 + src_slot;
+                const int to = pos0 + k;
+                if (is_swa) {
+                    const size_t fo = size_t(from % swa_ring) * kv_width;
+                    const size_t to_o = size_t(to % swa_ring) * kv_width;
+                    half *kc = k_swa_all[l], *vc = v_swa_all[l];
+                    for (int i = tid; i < kv_width; i += 256) {
+                        kc[to_o + i] = kc[fo + i];
+                        vc[to_o + i] = vc[fo + i];
+                    }
+                } else if (global_q8) {
+                    const int fp = from >> KV_PAGE_SHIFT, tp = to >> KV_PAGE_SHIFT;
+                    const size_t fo = size_t(from & KV_PAGE_MASK) * kv_width;
+                    const size_t to_o = size_t(to & KV_PAGE_MASK) * kv_width;
+                    int8_t *kd = k_q8_all[l][tp], *vd = v_q8_all[l][tp];
+                    const int8_t *ks = k_q8_all[l][fp], *vs = v_q8_all[l][fp];
+                    for (int i = tid; i < kv_width; i += 256) {
+                        kd[to_o + i] = ks[fo + i];
+                        vd[to_o + i] = vs[fo + i];
+                    }
+                    const int sc_w = kv_width >> 5;
+                    const size_t sfo = size_t(from & KV_PAGE_MASK) * sc_w;
+                    const size_t sto = size_t(to & KV_PAGE_MASK) * sc_w;
+                    if (tid < sc_w) {
+                        k_sc_all[l][tp][sto + tid] = k_sc_all[l][fp][sfo + tid];
+                        v_sc_all[l][tp][sto + tid] = v_sc_all[l][fp][sfo + tid];
+                    }
+                } else {
+                    const int fp = from >> KV_PAGE_SHIFT, tp = to >> KV_PAGE_SHIFT;
+                    const size_t fo = size_t(from & KV_PAGE_MASK) * kv_width;
+                    const size_t to_o = size_t(to & KV_PAGE_MASK) * kv_width;
+                    half *kd = k_pages_all[l][tp], *vd = v_pages_all[l][tp];
+                    const half *ks = k_pages_all[l][fp], *vs = v_pages_all[l][fp];
+                    for (int i = tid; i < kv_width; i += 256) {
+                        kd[to_o + i] = ks[fo + i];
+                        vd[to_o + i] = vs[fo + i];
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    } else if (tap_buf) {
+        for (int k = 1; k < plen; ++k) {
+            const int src_slot = ts->path_slots[k];
+            if (src_slot != k) {
+                const float *src = tap_buf + size_t(src_slot) * tap_stride;
+                float *dst = tap_buf + size_t(k) * tap_stride;
+                for (int i = tid; i < tap_stride; i += 256) dst[i] = src[i];
+            }
+            __syncthreads();
+        }
     }
 }

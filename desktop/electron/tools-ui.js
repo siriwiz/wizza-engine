@@ -62,9 +62,18 @@
   function mount(deps){
     ({ui,el}=deps);
     const {icon,button}=deps;
-    $('wz-footer').insertAdjacentHTML('beforeend','<button id="wz-tools" popovertarget="wz-tool-menu">'+icon('agent')+'<span>Tools</span>'+icon('down')+'</button>');
+    const control=document.querySelector('.composer .controls [data-settings]');
+    control.outerHTML='<button type="button" id="wz-chat-mode" popovertarget="wz-mode-menu" aria-haspopup="dialog">'+
+      icon('chat')+'<span>Chat</span>'+icon('down')+'</button>';
     document.body.insertAdjacentHTML('beforeend',
-      '<div popover id="wz-tool-menu" role="dialog" aria-label="Agent tools">'+button('wz-agent','Agent','agent','Agent')+
+      '<div popover id="wz-mode-menu" role="dialog" aria-label="Chat mode">'+
+      '<button type="button" id="wz-chat">'+icon('chat')+'<span>Chat</span>'+icon('done')+'</button>'+
+      '<button type="button" id="wz-agent">'+icon('agent')+'<span>Agent</span>'+icon('done')+'</button></div>');
+    $('wz-footer').insertAdjacentHTML('beforeend','<button id="wz-tools" popovertarget="wz-tool-menu" aria-haspopup="dialog" aria-label="Permissions">'+
+      '<span>Permissions</span>'+icon('down')+'</button>');
+    document.body.insertAdjacentHTML('beforeend',
+      '<div popover id="wz-tool-menu" role="dialog" aria-label="Permissions">'+
+      '<div id="wz-permissions" role="group" aria-label="Approval level"></div>'+
       button('wz-manage','Tools & integrations','code','Tools & integrations')+'</div>'+
       '<dialog id="wz-mcp" aria-labelledby="wz-mcp-title"><div><strong id="wz-mcp-title">MCP servers</strong>'+button('wz-mcp-close','Close','close')+'</div>'+
 

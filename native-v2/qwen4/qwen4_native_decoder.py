@@ -986,6 +986,37 @@ def _gpu_vram_gib() -> float:
     return 12.0
 
 
+def _gpu_cc(hint: str = "") -> int:
+    raw = str(hint or os.environ.get("WIZZA_GPU_CC", "")).strip()
+    if raw.isdigit():
+        val = int(raw)
+        if val >= 50:
+            return val
+    try:
+        candidates = ["libnvidia-ml.so.1"] if sys.platform.startswith("linux") else [
+            r"C:\Windows\System32\nvml.dll",
+            r"C:\Program Files\NVIDIA Corporation\NVSMI\nvml.dll",
+            "nvml.dll",
+        ]
+        nvml = None
+        for p in candidates:
+            if p in ("nvml.dll", "libnvidia-ml.so.1") or os.path.isfile(p):
+                try:
+                    nvml = c.CDLL(p)
+                    break
+                except OSError:
+                    continue
+        if nvml and nvml.nvmlInit_v2() == 0:
+            h = c.c_void_p()
+            if nvml.nvmlDeviceGetHandleByIndex_v2(c.c_uint(0), c.byref(h)) == 0:
+                maj, min_ = c.c_int(0), c.c_int(0)
+                if nvml.nvmlDeviceGetCudaComputeCapability(h, c.byref(maj), c.byref(min_)) == 0 and maj.value > 0:
+                    return int(maj.value) * 10 + int(min_.value)
+    except Exception:
+        pass
+    return 89
+
+
 def _locate_ple_shard(target_path: Path, is_flash: bool) -> Path | None:
     tools_dir = str(ROOT / "tools")
     if tools_dir not in sys.path:
@@ -1464,10 +1495,10 @@ class Qwen4Decoder:
         raw_profile = _env("WIZZA_RTX_PROFILE", "micro").strip().lower()
         rtx_profile = "" if raw_profile in ("0", "off", "false", "none") else raw_profile
         rtx_micro = rtx_profile == "micro"
-        micro_q4 = rtx_micro and not is_flash and ram_gib >= 48 and 10.5 <= vram_gib <= 16.5
+        micro_q4 = rtx_micro and not is_flash and ram_gib >= 48 and vram_gib >= 10.5
         if micro_q4 and "WIZZA_PLE_IO" not in os.environ and "WIZZA_PLE_IO" not in self._extra_env:
             ple_io = _env("WIZZA_MICRO_Q4_PLE_IO", "ram")
-        micro_flash = rtx_micro and is_flash and 10.5 <= vram_gib <= 16.5
+        micro_flash = rtx_micro and is_flash and vram_gib >= 10.5
         if micro_flash and ram_gib >= 60 and "WIZZA_PLE_IO" not in os.environ and "WIZZA_PLE_IO" not in self._extra_env:
             ple_io = _env("WIZZA_MICRO_FLASH_PLE_IO", ple_io)
         rtx_balanced = not is_flash and rtx_profile in ("balanced", "wide", "micro")
@@ -1536,7 +1567,8 @@ class Qwen4Decoder:
             if dv_p is not None:
                 args.extend(["--mtp-draft-vocab", str(dv_p)])
             # This is target capacity. DFlash2 still predicts at most seven IDs.
-            target_rows = int(_env("WIZZA_RTX_TARGET_ROWS", "16"))
+            default_target_rows = "8" if vram_gib < 10.0 else "16"
+            target_rows = int(_env("WIZZA_RTX_TARGET_ROWS", default_target_rows))
             if target_rows not in (8, 12, 16):
                 raise ValueError("WIZZA_RTX_TARGET_ROWS must be 8, 12 or 16")
             sizes = {8: "8", 12: "12", 16: "12,16"}[target_rows]
@@ -1544,26 +1576,26 @@ class Qwen4Decoder:
             args.extend(["--lookup-chain", _env("WIZZA_LOOKUP_CHAIN", chain_max), "--lookup-max-t", str(target_rows), "--lookup-sizes", sizes])
 
         if is_flash:
-            pf_max = "auto:16384" if vram_gib >= 11.0 else "auto:8192"
+            pf_max = "auto:8192" if vram_gib < 11.0 else ("auto:24576" if vram_gib >= 23.0 else "auto:16384")
             args.extend(["--prefill", pf_max, "--kv", "int8"])
             if vram_gib < 40.0:
-                kv_res = "32768" if vram_gib >= 22.0 else "16384"
+                kv_res = "8192" if vram_gib < 10.0 else ("65536" if vram_gib >= 22.0 else "16384")
                 args.extend(["--kv-resident", str(min(int(kv_res), eff_ctx))])
-            flash_res_default = "704" if vram_gib <= 16.0 else "768"
+            flash_res_default = "448" if vram_gib < 10.0 else ("704" if vram_gib <= 16.0 else "768")
             if micro_flash:
                 flash_res_default = _env("WIZZA_MICRO_FLASH_RESERVE_MIB", "512")
             reserve_mib = _env("WIZZA_VRAM_RESERVE_MIB", flash_res_default)
-            conv_mib = "2048" if ram_gib >= 32.0 else "1024"
-            conv_free = "6144" if ram_gib >= 32.0 else "4096"
+            conv_mib = _env("WIZZA_CONV_CACHE_MIB", "512" if ram_gib < 20.0 else ("2048" if ram_gib >= 32.0 else "1024"))
+            conv_free = _env("WIZZA_CONV_MIN_FREE_MIB", "2048" if ram_gib < 20.0 else ("6144" if ram_gib >= 32.0 else "4096"))
         else:
-            pf_max = "auto:24576" if vram_gib >= 11.0 else "auto:8192"
+            pf_max = "auto:8192" if vram_gib < 11.0 else ("auto:32768" if vram_gib >= 23.0 else "auto:24576")
             args.extend(["--prefill", pf_max, "--kv", "int8", "--kv-grow"])
-            reserve_default = "640" if vram_gib <= 16.0 else "768"
+            reserve_default = "448" if vram_gib < 10.0 else ("640" if vram_gib <= 16.0 else "768")
             if micro_q4:
                 reserve_default = _env("WIZZA_MICRO_Q4_RESERVE_MIB", "480")
             reserve_mib = _env("WIZZA_VRAM_RESERVE_MIB", reserve_default)
-            conv_mib = "6144" if ram_gib >= 32.0 else "2048"
-            conv_free = "8192" if ram_gib >= 32.0 else "4096"
+            conv_mib = _env("WIZZA_CONV_CACHE_MIB", "512" if ram_gib < 20.0 else ("6144" if ram_gib >= 32.0 else "2048"))
+            conv_free = _env("WIZZA_CONV_MIN_FREE_MIB", "2048" if ram_gib < 20.0 else ("8192" if ram_gib >= 32.0 else "4096"))
 
         args.extend([
             "--max-context", str(eff_ctx),
@@ -1574,9 +1606,13 @@ class Qwen4Decoder:
             "--pool-workers", pool_workers,
         ])
 
+        gpu_cc = _gpu_cc(_env("WIZZA_GPU_CC"))
+        sm89_def = "1" if gpu_cc == 89 else "0"
+        l2_pf_def = "1" if gpu_cc in (89, 90) else "0"
+        gdn_tc_def = "1" if gpu_cc >= 80 else "0"
         if is_flash:
             env_defaults = {
-                "WIZZA_SM89_PERF": "1",
+                "WIZZA_SM89_PERF": sm89_def,
                 "WIZZA_QFUSE": "0",
                 "WIZZA_ROUTE_WIN": "1",
                 "WIZZA_DF2_EARLY_LAUNCH": "1",
@@ -1585,17 +1621,17 @@ class Qwen4Decoder:
                 "WIZZA_SPEC_PROB": "1",
                 "WIZZA_SPEC_PROB_GATE": "top",
                 "WIZZA_VERIFY_ASYNC_LAUNCH": "1",
-                "WIZZA_L2_PF": "1",
+                "WIZZA_L2_PF": l2_pf_def,
                 "WIZZA_SELECT_TWO_PASS": "1",
                 "WIZZA_PF_HC_REGION": "1",
-                "WIZZA_PREFILL_LEND_PCT": "90",
+                "WIZZA_PREFILL_LEND_PCT": "95" if vram_gib < 10.0 else "90",
                 "WIZZA_ROUTE_PRIOR": "2.2",
                 "WIZZA_ROUTE_PRIOR_MIN_RANK": "2",
                 "WIZZA_TOPP_ENERGY": "0.85",
                 "WIZZA_TOPP_MIN_K": "3",
                 "WIZZA_TOPP_COALESCE": "1",
                 "WIZZA_ROUTE_TAIL_SKIP": "0",
-                "WIZZA_GDN_TC": "1",
+                "WIZZA_GDN_TC": gdn_tc_def,
                 "WIZZA_GDN_TC_NP": "1",
                 "WIZZA_VERIFY_DEVICE_HITS": "1",
                 "WIZZA_DF2_INDEXED_HEAD": "1",
@@ -1612,7 +1648,7 @@ class Qwen4Decoder:
             }
         else:
             env_defaults = {
-                "WIZZA_SM89_PERF": "1",
+                "WIZZA_SM89_PERF": sm89_def,
                 "WIZZA_SPEC_COST": "0",
                 "WIZZA_DF2_PHASE": "0",
                 "WIZZA_DF2_CB_HOST": "1",
@@ -1624,7 +1660,7 @@ class Qwen4Decoder:
                 "WIZZA_FUSE_WAIT": "0",
                 "WIZZA_DRAFT_AUTO_LANG": "0",
                 "WIZZA_DRAFT_KEEP": "0",
-                "WIZZA_PLE_BG_WARM": "1",
+                "WIZZA_PLE_BG_WARM": "0" if ram_gib < 20.0 else "1",
                 "WIZZA_HC_Q8": "1",
                 "WIZZA_QFUSE": "0",
                 "WIZZA_ROUTE_WIN": "1",
@@ -1638,7 +1674,7 @@ class Qwen4Decoder:
                 "WIZZA_DF2_GEMM_TC": "1",
                 "WIZZA_ADAPT_NOWAIT": "0",
                 "WIZZA_VERIFY_ASYNC_LAUNCH": "1",
-                "WIZZA_L2_PF": "1",
+                "WIZZA_L2_PF": l2_pf_def,
                 "WIZZA_SPEC_PROB": "1",
                 "WIZZA_SPEC_PROB_GATE": "top",
                 "WIZZA_SELECT_TWO_PASS": "1",
@@ -1646,7 +1682,7 @@ class Qwen4Decoder:
                 "WIZZA_PF_FUSED_KQ": "1",
                 "WIZZA_PF_HC_REGION": "1",
                 "WIZZA_PREFILL_LEND_PCT": "95",
-                "WIZZA_GDN_TC": "1",
+                "WIZZA_GDN_TC": gdn_tc_def,
                 "WIZZA_GDN_TC_NP": "2",
                 "WIZZA_VERIFY_DEVICE_HITS": "1",
                 "WIZZA_CPU_IQ_ALL_EXACT1": "1",
@@ -1682,7 +1718,9 @@ class Qwen4Decoder:
             if is_flash and ram_gib >= 60:
                 env_map["WIZZA_PREFILL_CPU_SHARE"] = "auto"
         if rtx_flash:
-            env_map.update(WIZZA_FUSE_WAIT="1", WIZZA_GDN_TC_NP="2")
+            env_map.update(WIZZA_FUSE_WAIT="1")
+            if gpu_cc >= 80:
+                env_map["WIZZA_GDN_TC_NP"] = "2"
         for k, v in self._extra_env.items():
             if k.startswith(("WIZZA_", "CUDA_")):
                 env_map[k] = v

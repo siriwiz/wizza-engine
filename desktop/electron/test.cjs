@@ -27,6 +27,14 @@ exports.run=async win=>{
   }
   await until("document.querySelector('#listLocal')?.children.length>0");
   note(await js('document.body.innerText.slice(0,200).replaceAll("\\n"," ")'));
+  if(process.argv.includes('--sidebar-check')){
+    await require('./sidebar-check.cjs').run(win,note);
+    note('PASS');win.close();return;
+  }
+  if(process.argv.includes('--dashboard-check')){
+    await require('./dashboard-check.cjs').run(win,note);
+    note('PASS');win.close();return;
+  }
   if(process.argv.includes('--motion-check')){
     await require('./motion-check.cjs').run(win,note);
     note('PASS');win.close();return;
@@ -549,9 +557,12 @@ exports.run=async win=>{
     await check("document.querySelector('#quickPanel').offsetWidth===0");
     await js("document.querySelector('.assistant .act-edit-msg').click();document.querySelector('#msgEditor textarea').value='Edited in QA';document.querySelector('#msgEditor [value=apply]').click()");
     await until("document.querySelector('.assistant .msg-body').innerText.includes('Edited in QA')");
-    await js("document.querySelector('.assistant .act-delete-msg').click();document.querySelector('#msgEditor [value=cancel]').click()");
+    await js("document.querySelector('.assistant .act-delete-msg').click()");
+    await click('dc-cancel');
+    await until("!document.querySelector('#desk-confirm')");
     await check("window.wizzaUI.session().messages.length===2");
-    await js("document.querySelector('.assistant .act-delete-msg').click();document.querySelector('#msgEditor [value=apply]').click()");
+    await js("document.querySelector('.assistant .act-delete-msg').click()");
+    await click('dc-accept');
     await until("window.wizzaUI.session().messages.length===1");
     await js("window.wizzaUI.revise(window.wizzaUI.session().messages[0],null)");
     note('Edit, cancel, delete PASS');
@@ -589,7 +600,9 @@ exports.run=async win=>{
     await pause(400);
     await check("document.querySelector('.assistant .msg-metrics').textContent.includes('tok/s') && document.querySelector('.assistant .msg-metrics span:first-child').textContent.endsWith('s')");
     await shot('chat');
-    await js("window.confirm=()=>true;document.querySelector('#deskPower').click()");
+    await click('deskPower');
+    await check("document.querySelector('#desk-confirm[open]').dataset.kind==='stopEngine'");
+    await click('dc-accept');
     await until("document.querySelector('#powerText').innerText==='Start engine'",45000);
     note('Engine stopped');
   }

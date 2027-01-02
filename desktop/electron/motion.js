@@ -18,32 +18,92 @@ document.addEventListener('DOMContentLoaded', () => {
     if (reduced.matches) for (const animation of playing) animation.cancel();
   });
 
-  // Animate the highlight only. The real buttons and focus rings stay put.
-  function track(group) {
-    const selected = ':scope > button:is([aria-current="page"],[aria-pressed="true"],.active)';
-    let prior = group.querySelector(selected), active;
-    new MutationObserver(() => {
-      const next = group.querySelector(selected);
-      // Source and context filters can be rebuilt in-place by the host.
-      const previous = prior?.isConnected ? prior :
-        [...group.children].find(el => el.textContent === prior?.textContent);
-      prior = next;
-      if (reduced.matches || next === previous || !previous || !next) return;
-      const a = previous.getBoundingClientRect(), b = next.getBoundingClientRect();
-      if (!a.width || !b.width || !b.height || !a.height) return;
-      active?.cancel();
-      next.classList.add('wz-selecting');
-      const from = 'translate(' + (a.x-b.x) + 'px,' + (a.y-b.y) + 'px) scale(' +
-        (a.width/b.width) + ',' + (a.height/b.height) + ')';
-      const animation = play(next, [{transform:from}, {transform:'none'}],
-        {pseudoElement:'::before',duration:255}, () => {
-          if (active === animation || prior !== next) next.classList.remove('wz-selecting');
-        });
-      active = animation;
-    }).observe(group, {subtree:true,childList:true,attributes:true,attributeFilter:['aria-current','aria-pressed','class']});
+  // Keep the source title outside hover, including dynamic labels. Only the
+  // pointed element is observed, never the document or the message stream.
+  const tip=document.createElement('div');
+  tip.id='wz-tip';
+  tip.setAttribute('role','tooltip');
+  tip.popover='manual';
+  document.body.append(tip);
+  let owner, label, timer, described, dismissed;
+  const visibility=new ResizeObserver(()=>{
+    if(!owner?.isConnected||!owner.getClientRects().length)release();
+    else if(tip.matches(':popover-open'))place();
+  });
+  function place(){
+    const r=owner.getBoundingClientRect(),gap=8;
+    const left=Math.max(gap,Math.min(innerWidth-tip.offsetWidth-gap,r.left+(r.width-tip.offsetWidth)/2));
+    const below=r.bottom+gap,above=r.top-tip.offsetHeight-gap;
+    const top=below+tip.offsetHeight<=innerHeight-gap?below:Math.max(gap,above);
+    tip.style.left=Math.round(left)+'px';
+    tip.style.top=Math.round(top)+'px';
   }
-  document.querySelectorAll('#sidebar nav, .pref-rail nav, .pref-choice, .lib-switch, .lib-sources, #contextChoices')
-    .forEach(track);
+  function dismiss(){
+    if(!owner||dismissed)return;
+    clearTimeout(timer);dismissed=true;
+    if(tip.matches(':popover-open'))tip.hidePopover();
+    if(described){
+      const rest=(described.getAttribute('aria-describedby')||'').split(/\s+/).filter(id=>id&&id!==tip.id);
+      if(rest.length)described.setAttribute('aria-describedby',rest.join(' '));
+      else described.removeAttribute('aria-describedby');
+      described=null;
+    }
+    tip.textContent='';
+  }
+  function release(){
+    dismiss();
+    visibility.disconnect();
+    changes.disconnect();
+    if(owner?.getAttribute('title')===''&&label)owner.title=label;
+    owner=null;
+  }
+  const changes=new MutationObserver(()=>{
+    if(!owner)return;
+    const next=owner.getAttribute('title');
+    if(!next){label='';release();return;}
+    label=next;
+    suppress();
+    if(tip.matches(':popover-open')){tip.textContent=label;place();}
+  });
+  function suppress(){
+    changes.disconnect();
+    owner.setAttribute('title','');
+    changes.observe(owner,{attributes:true,attributeFilter:['title']});
+  }
+  function reveal(){
+    if(!owner?.isConnected||!owner.matches(':hover')||!owner.getClientRects().length)return release();
+    if(dismissed||!label)return;
+    tip.textContent=label;
+    tip.showPopover();
+    place();
+    described=owner;
+    const prior=owner.getAttribute('aria-describedby');
+    owner.setAttribute('aria-describedby',prior?prior+' '+tip.id:tip.id);
+  }
+  document.addEventListener('pointerover',e=>{
+    if(e.pointerType==='touch'||e.buttons)return;
+    const target=e.target.closest('[title]');
+    if(owner===target)return;
+    release();
+    if(!target||!target.title?.trim?.())return;
+    owner=target;label=target.title;dismissed=false;
+    suppress();
+    visibility.observe(owner);
+    timer=setTimeout(reveal,410);
+  },true);
+  document.addEventListener('pointerout',e=>{
+    if(owner&&(!(e.relatedTarget instanceof Node)||!owner.contains(e.relatedTarget)))release();
+  },true);
+  document.addEventListener('pointerdown',()=>document.documentElement.toggleAttribute('data-wz-pointer',true),true);
+  document.addEventListener('keydown',()=>document.documentElement.removeAttribute('data-wz-pointer'),true);
+  for(const type of ['pointerdown','keydown','scroll','wheel','pointercancel'])
+    document.addEventListener(type,dismiss,true);
+  window.addEventListener('blur',release);
+  window.addEventListener('resize',dismiss);
+  document.addEventListener('visibilitychange',release);
+  document.addEventListener('beforetoggle',e=>{
+    if(e.target!==tip&&e.target.matches('dialog,[popover]'))dismiss();
+  },true);
 
   const list = document.getElementById('messageList');
   let lastId = list.lastElementChild?.dataset.msgId;

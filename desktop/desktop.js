@@ -1,6 +1,69 @@
 (() => {
   const $=id=>document.getElementById(id), bridge=window.chrome.webview;
   let info, current, waiting=null, switching=null, sent=false;
+  // One modal for local actions. Tool permissions use their own approval channel.
+  const trash='M4 6h16M9 6V3h6v3M6 6l1 14a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1l1-14M10 10v7m4-7v7';
+  const decisions={
+    deleteMessage:['Delete message?', 'Only this message will be removed. The rest of the conversation will stay intact.', 'Delete message', 'danger',trash],
+    deleteChat:['Delete chat?', 'This permanently deletes all messages in this chat.', 'Delete chat', 'danger',trash],
+    clearChat:['Clear messages?', 'All messages will be permanently removed. The chat will stay in your workspace.', 'Clear messages', 'danger',
+      'M4 16l-1-1a2 2 0 0 1 0-3l9-9a2 2 0 0 1 3 0l6 6a2 2 0 0 1 0 3l-9 9H9l-5-5Zm2-7 9 9m-5 3h11'],
+    resetUsage:['Clear statistics?', 'Usage history for all models in this profile will be permanently deleted. Your chats will stay intact.', 'Clear statistics', 'danger',
+      'M4 5v15h16M9 15v-3m5 3V6m5 9V9'],
+    stopEngine:['Stop engine?', 'Wizza will unload the model to free GPU memory. Active API requests will end.', 'Stop engine', 'warning',
+      'M12 2v9M6.4 5.7a9 9 0 1 0 11.2 0'],
+    switchModel:['Switch model?', 'Wizza will stop the current engine and load this model. Active API requests will end.', 'Switch model', 'accent',
+      'M3 7h17m-4-4 4 4-4 4M21 17H4m4-4-4 4 4 4'],
+    quit:['Close Wizza?', 'Closing Wizza will stop the local engine, unload the model and end active API requests.', 'Close Wizza', 'warning',
+      'M10 4H5a1 1 0 0 0-1 1v14a1 1 0 0 0 1 1h5m4-13 5 5-5 5m5-5H9']
+  };
+  const icon=path=>'<svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="'+path+'"/></svg>';
+  let pending=false;
+  window.wizzaConfirm=async(kind,subject='')=>{
+    if(pending || !Object.hasOwn(decisions,kind))return false;
+    const [heading,body,label,tone,path]=decisions[kind];
+    const modal=document.createElement('dialog');
+    modal.id='desk-confirm';
+    modal.dataset.kind=kind;
+    modal.dataset.tone=tone;
+    modal.setAttribute('role','alertdialog');
+    modal.setAttribute('aria-labelledby','dc-title');
+    modal.setAttribute('aria-describedby',subject?'dc-subject dc-copy':'dc-copy');
+    modal.innerHTML='<div class="dc-top"><span>'+icon(path)+'</span><h2 id="dc-title"></h2>'+
+      '<button id="dc-close" aria-label="Cancel">'+icon('M6 6l12 12M18 6 6 18')+'</button></div>'+
+      '<p id="dc-copy"></p><div id="dc-subject"><span dir="auto"></span></div>'+
+      '<div class="dc-actions"><button id="dc-cancel" autofocus></button><button id="dc-accept"></button></div>';
+    const get=id=>modal.querySelector('#dc-'+id);
+    get('title').textContent=heading;
+    get('copy').textContent=body;
+    get('cancel').textContent=kind==='quit'?'Keep open':'Cancel';
+    get('accept').textContent=label;
+    const context=get('subject');
+    context.hidden=!subject;
+    if(subject){
+      context.insertAdjacentHTML('afterbegin',icon(kind.endsWith('Chat')||kind==='deleteMessage'?
+        'M7 18l-4 3V6a3 3 0 0 1 3-3h12a3 3 0 0 1 3 3v9a3 3 0 0 1-3 3H7Z':
+        'M12 2 3 7v10l9 5 9-5V7zM3 7l9 5 9-5m-9 5v10M7.5 4.5l9 5'));
+      context.lastElementChild.textContent=subject;
+      context.title=subject;
+    }
+    const cancel=()=>modal.close();
+    get('close').onclick=get('cancel').onclick=cancel;
+    get('accept').onclick=()=>modal.close('accept');
+    // A drag that starts inside the card should not dismiss it.
+    const outside=e=>{const r=modal.getBoundingClientRect();return e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom;};
+    let backdrop=false;
+    modal.onpointerdown=e=>{backdrop=e.target===modal&&outside(e);};
+    modal.onclick=e=>{if(backdrop&&e.target===modal&&outside(e))cancel();};
+    pending=true;
+    document.body.append(modal);
+    try{
+      const done=new Promise(resolve=>modal.onclose=()=>resolve(modal.returnValue==='accept'));
+      modal.showModal();
+      return await done;
+    }finally{modal.remove();pending=false;}
+  };
+
   // Use GGUF metadata, including renamed and linked files. Never infer from quant names.
   // Base model cards: Qwen/Qwen4-35B-A3B, Qwen/Qwen3.8-Flash-Next,
   // meta-models/Muse-Glimmer-1.5-30B and mistralai/NemoChonk-Nano-95B-A7B-Preview.
@@ -78,12 +141,24 @@
     start();return false;
   };
   const title=m=>m.label.replace('Qwen4-35B-A3B','Qwen4 35B A3B').replace('·  Q3_K_XL','·  '+(m.file.includes('UD-Q3_K_XL')?'UD-Q3_K_XL':'Q3_K_XL'))+(m.key.endsWith('iq4-xs-atomic')?' · Atomic':m.file.includes('trunk40')?' · Strata':'');
-  function change(m) {
+  // Ignore stale confirmations when the controller changes state during a dialog.
+  let revision=0;
+  async function confirmStop(target){
+    const before=revision;
+    if(!await window.wizzaConfirm(target?'switchModel':'stopEngine',target?title(target):$('localName').textContent))return false;
+    if(before!==revision||!info.owned||info.status!=='online'||sent||window.wizzaUI.streaming()||
+      (target&&!info.models.some(m=>m.key===target.key&&m.file===target.file))){
+      window.wizzaUI.toast('Engine state changed. Please try again.');
+      return false;
+    }
+    return true;
+  }
+  async function change(m) {
     if(!info||sent||!['online','offline'].includes(info.status))return;
     if(info.status==='online'){
       if(!info.owned)return;
       if(window.wizzaUI.streaming())return window.wizzaUI.toast('Stop generation before changing models.');
-      if(!confirm('Stop the running engine and start '+title(m)+'?'))return;
+      if(!await confirmStop(m))return;
       switching={key:m.key};sent=true;post('stop');
     }else{
       current=m;window.wizzaUI.localBase();request('select');
@@ -140,11 +215,11 @@
       $('library').style.top=rect.bottom+7+'px';
     };
     $('rescan').onclick=()=>post('scan');
-    $('deskPower').onclick=()=>{
+    $('deskPower').onclick=async()=>{
       if(info.status==='offline')start();
       else if(info.owned){
         if(window.wizzaUI.streaming())return window.wizzaUI.toast('Stop generation first.');
-        if(!confirm('Stop the engine and unload the model? Active API requests will end.'))return;
+        if(!await confirmStop())return;
         waiting=null; sent=true;post('stop');draw();
       }
     };
@@ -152,6 +227,7 @@
     window.wizzaUI.resetModelSampling=()=>setSamplingModel(samplingModel);
     bridge.addEventListener('message',async({data})=>{
       const prev=info?.status;
+      if(prev!==data.status||info?.owned!==data.owned||current?.key!==data.models[data.index]?.key||info?.live!==data.live)revision++;
       info=data; sent=false; current=info.models[info.index];
       if(!prev && info.status==='offline'){
         let saved;

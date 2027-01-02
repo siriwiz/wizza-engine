@@ -1,5 +1,5 @@
 """
-WIZZA ENGINE v2.5.21 | ZERO-CONFIG PURE WIZZA AUTO-PACKER
+WIZZA ENGINE v2.5.22 | ZERO-CONFIG PURE WIZZA AUTO-PACKER
 ======================================================
 Wizza pack builder for Qwen4-35B-A3B (40L) & Qwen3.8-Flash-Next (48L)
 and any `qwen4exp` GGUF quantization (single-shard or multi-shard, split mid-layer, Hadamard APR).
@@ -1405,7 +1405,7 @@ def build_wizza_pack(
     meta_payload = {
         "schema": 2,
         "tool": "tools/wizza_autopack.py",
-        "wizza_version": "2.5.21",
+        "wizza_version": "2.5.22",
         "arch": arch,
         "n_layers": n_layers,
         "n_expert": n_expert,
@@ -1595,7 +1595,7 @@ def ensure_wizza_pack(
 
 
 def _cli_main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Wizza Engine v2.5.21 | Auto-Packer for qwen4exp and NemoChonk GGUFs")
+    ap = argparse.ArgumentParser(description="Wizza Engine v2.5.22 | Auto-Packer for qwen4exp and NemoChonk GGUFs")
     ap.add_argument("--gguf", required=True, help="Path to primary .gguf (or shard 00001-of-NNNNN)")
     ap.add_argument("--out", default="", help="Output pack directory (default: <gguf-dir>/pack)")
     actions = ap.add_mutually_exclusive_group()

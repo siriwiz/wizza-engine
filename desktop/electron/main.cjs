@@ -4,7 +4,9 @@ const fs=require('node:fs'), path=require('node:path'), readline=require('node:r
 const {spawn}=require('node:child_process');
 const base='http://127.0.0.1:8090/', desk=path.resolve(__dirname,'..'), root=path.resolve(desk,'..');
 const qa=process.argv.includes('--check-ui'),dev=qa||process.argv.includes('--dev');
-const profile=qa?(process.argv.includes('--harness-check')?'HarnessTest':process.argv.includes('--sampling-check')?'SamplingTest':'FrameTest'):dev?'ElectronPreview':'Electron';
+const sidebarCheck=qa&&process.argv.includes('--sidebar-check');
+const dialogCheck=qa&&process.argv.includes('--dialog-check');
+const profile=dialogCheck?'DialogTest':sidebarCheck?'SidebarTest':qa&&process.argv.includes('--dashboard-check')?'DashboardTest':qa?(process.argv.includes('--harness-check')?'HarnessTest':process.argv.includes('--sampling-check')?'SamplingTest':'FrameTest'):dev?'ElectronPreview':'Electron';
 app.setPath('userData',path.join(app.getPath('appData'),'Wizza',profile));
 app.setAppUserModelId('Wizza.Desktop.'+profile);
 const title=dev?'Wizza Dev Preview · Electron':'Wizza Desktop';
@@ -41,7 +43,7 @@ const assets=new Map([['/',path.join(root,'web/index.html')]]);
 for(const name of ['app.js','scene.js','attachments.js','chat-render.js','styles.css','inter-latin.woff2','wizza.svg','favicon.svg','flux.png','ascii_art.js'])
   assets.set('/wizza-assets/'+name,path.join(root,'web',name));
 for(const name of ['desktop.js','desktop.css']) assets.set('/'+name,path.join(desk,name));
-for(const name of ['frame.js','frame.css','models.js','models.css','harness.js','workspace.js','workspace.css','tools-ui.js','tools-ui.css','preferences.js','preferences.css','integrations.js','integrations.css','motion.css','motion.js'])assets.set('/'+name,path.join(__dirname,name));
+for(const name of ['frame.js','frame.css','models.js','models.css','harness.js','workspace.js','workspace.css','tools-ui.js','tools-ui.css','preferences.js','preferences.css','integrations.js','integrations.css','motion.css','motion.js','dashboard.css','dashboard-data.js','dashboard.js','sidebar.css','sidebar.js'])assets.set('/'+name,path.join(__dirname,name));
 const mime={'.js':'application/javascript','.css':'text/css','.html':'text/html','.woff2':'font/woff2','.svg':'image/svg+xml','.png':'image/png'};
 function substitute(src,word,withText){
   if(!src.includes(word))throw Error('Incompatible Wizza Studio adapter: '+word);
@@ -49,12 +51,14 @@ function substitute(src,word,withText){
 }
 function readAsset(route,file){
   if(route==='/')return fs.readFileSync(file,'utf8')
+    .replace('<button class="nav-tab" data-view="xray"', '<button class="nav-tab" data-view="dashboard" id="dashboardTab"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="3" y="3" width="7" height="10" rx="1.5"/><rect x="14" y="3" width="7" height="6" rx="1.5"/><rect x="3" y="17" width="7" height="4" rx="1.5"/><rect x="14" y="13" width="7" height="8" rx="1.5"/></svg>Dashboard</button>$&')
+    .replace('<section class="view-pane active empty" id="view-chat">','<section class="view-pane" id="view-dashboard" aria-label="Dashboard"></section>$&')
     .replace('<button class="nav-tab" data-view="xray"', '<button class="nav-tab" data-view="models" id="modelsTab"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linejoin="round"><path d="m12 2 10 5-10 5L2 7zM2 12l10 5 10-5M2 17l10 5 10-5"/></svg>Models</button>$&')
     .replace('<section class="view-pane active empty" id="view-chat">','<section class="view-pane" id="view-models" aria-label="Models"></section>$&')
     .replace('<div class="bottom"><button data-settings','<div class="bottom"><button id="preferencesTab" class="nav-tab" data-view="preferences"')
     .replace('<section class="view-pane active empty" id="view-chat">','<section class="view-pane" id="view-preferences" aria-label="Settings"></section>$&')
     .replace('</head>',
-    '<link rel="stylesheet" href="/desktop.css"><link rel="stylesheet" href="/frame.css"><script defer src="/desktop.js"></script><link rel="stylesheet" href="/models.css"><script defer src="/frame.js"></script><script defer src="/models.js"></script><link rel="stylesheet" href="/workspace.css"><script defer src="/harness.js"></script><link rel="stylesheet" href="/tools-ui.css"><script defer src="/tools-ui.js"></script><script defer src="/workspace.js"></script><link rel="stylesheet" href="/preferences.css"><script defer src="/preferences.js"></script><link rel="stylesheet" href="/integrations.css"><script defer src="/integrations.js"></script><link rel="stylesheet" href="/motion.css"><script defer src="/motion.js"></script></head>');
+    '<link rel="stylesheet" href="/desktop.css"><link rel="stylesheet" href="/frame.css"><script defer src="/desktop.js"></script><link rel="stylesheet" href="/models.css"><script defer src="/frame.js"></script><script defer src="/models.js"></script><link rel="stylesheet" href="/workspace.css"><script defer src="/harness.js"></script><link rel="stylesheet" href="/tools-ui.css"><script defer src="/tools-ui.js"></script><script defer src="/workspace.js"></script><link rel="stylesheet" href="/preferences.css"><script defer src="/preferences.js"></script><link rel="stylesheet" href="/integrations.css"><script defer src="/integrations.js"></script><link rel="stylesheet" href="/dashboard.css"><script defer src="/dashboard-data.js"></script><script defer src="/dashboard.js"></script><link rel="stylesheet" href="/sidebar.css"><script defer src="/sidebar.js"></script><link rel="stylesheet" href="/motion.css"><script defer src="/motion.js"></script></head>');
   if(route==='/desktop.js')return substitute(fs.readFileSync(file,'utf8'),'window.chrome.webview','window.wizzaHost');
   if(route==='/wizza-assets/attachments.js')return substitute(fs.readFileSync(file,'utf8'),'async function add(selection) {',
     'async function add(selection) { if(local() && !await window.desktopFiles(selection)) return;');
@@ -62,6 +66,14 @@ function readAsset(route,file){
   let text=fs.readFileSync(file,'utf8').replace('Chats saved in this browser','Chats saved in Wizza Desktop');
   text=substitute(text,'const files = attachments.take();',
     'if (isLocalWizzaBase(state.settings.baseUrl) && !window.desktopGate(overrideText,sendPrompt)) return; const files = attachments.take();');
+  // Desktop accounting runs once per final response, outside the token rendering loop.
+  text=substitute(text,'let usage = null;', 'let usage = null; const desktopUsage = {rounds:[]};');
+  text=substitute(text,'let finishReason = null;', 'let finishReason = null; desktopUsage.rounds.push(null);');
+  text=substitute(text,'usage = pkt.usage;', `usage = pkt.usage;
+    desktopUsage.rounds[desktopUsage.rounds.length-1] = usage;
+    desktopUsage.model = pkt.model || desktopUsage.model;`);
+  text=substitute(text,'run?.finish(outcome);',
+    'run?.finish(outcome); window.wizzaUsage?.record(sess.id,asstMsg,desktopUsage,localNative ? state.telemetry?.model || model : model,localNative);');
   return substitute(text,'initLayerMatrix();',fs.readFileSync(path.join(__dirname,'adapter.js'),'utf8')+'\ninitLayerMatrix();');
 }
 async function serve(request){
@@ -146,7 +158,7 @@ async function open(){
   const approvals=require('./approvals.cjs').register({ipcMain,win,trusted,app,dialog});
   require('./web-search.cjs').register({ipcMain,win,trusted,dialog:approvals});
   require('./project.cjs').register({win,app,dialog:approvals,ipcMain,trusted,
-    qaFolder:qa && process.argv.includes('--harness-check') ? path.join(app.getPath('userData'),'test-project') : null});
+    qaFolder:qa && (sidebarCheck||process.argv.includes('--harness-check')) ? path.join(app.getPath('userData'),'test-project') : null});
   const {adapters,gateway}=require('./lan.cjs');
   const {clipboard,safeStorage}=require('electron');
   const closeMcp=require('./mcp.cjs').register({app,win,ipcMain,trusted,safeStorage,dialog:approvals});
@@ -198,7 +210,7 @@ async function open(){
     scan:()=>{if(!exiting)host.stdin.write(JSON.stringify({action:'scan',linked:library.linked()})+'\n');}
   });
   ipcMain.on('control',(e,msg)=>{
-    if(!trusted(e)||!['init','scan','select','start','stop'].includes(msg?.action))return;
+    if(dialogCheck||!trusted(e)||!['init','scan','select','start','stop'].includes(msg?.action))return;
     if(qa&&!['init','scan'].includes(msg.action)&&!process.argv.includes('--chat-check')){
       // Keep preview tests local to the QA renderer even if another instance is serving.
       if(msg.action==='select'&&info?.models[msg.index]?.key===msg.key){
@@ -212,13 +224,42 @@ async function open(){
     if(msg.action==='start')requested=true;
     host.stdin.write(line+'\n');
   });
+  // Keep the host and all in-flight work alive until the user explicitly agrees.
+  let askingToQuit=false,closeApproved=false;
+  async function confirmExit(){
+    if(askingToQuit)return;
+    askingToQuit=true;
+    try{
+      let approved;
+      try{
+        approved=await win.webContents.executeJavaScript("window.wizzaConfirm?.('quit')");
+      }catch{ /* Renderer unavailable. Use a native prompt only for recovery. */ }
+      if(win.isDestroyed()||exiting)return;
+      if(typeof approved!=='boolean'){
+        const result=await dialog.showMessageBox(win,{type:'question',title,message:'Close Wizza and stop this engine?',detail:'Active requests to this engine will end.',buttons:['Keep open','Close'],defaultId:0,cancelId:0});
+        approved=result.response===1;
+      }
+      if(approved&&!win.isDestroyed()){
+        closeApproved=true;
+        win.close();
+      }
+    }finally{askingToQuit=false;}
+  }
   win.on('close',e=>{
-    if(!qa&&!exiting && (info?.owned||requested) && dialog.showMessageBoxSync(win,{type:'question',title,message:'Close Wizza and stop this engine?',detail:'Active requests to this engine will end.',buttons:['Keep open','Close'],defaultId:0,cancelId:0})!==1){e.preventDefault();return;}
+    if(!exiting&&!closeApproved && (dialogCheck||(!qa&&(info?.owned||requested)))){
+      e.preventDefault();
+      confirmExit().catch(err=>console.error(err.message));
+      return;
+    }
     closeMcp();library.close();stopSharing();exiting=true;clearInterval(watcher);host?.stdin.end();
   });
   if(qa)win.webContents.on('console-message',details=>{
     if(details.level==='error')console.error(details.message,details.sourceId,details.lineNumber);
   });
+  if(dialogCheck){
+    await require('./dialog-check.cjs').run(win,base);
+    return;
+  }
   controller();
   await win.loadURL(base);
   if(dev&&!qa)enableReload();

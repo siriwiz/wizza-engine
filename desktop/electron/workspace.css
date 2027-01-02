@@ -2,7 +2,7 @@
 #workspace main{container:desk / inline-size}
 #workspace #view-chat{container:conversation / inline-size}
 /* Size the frame before page scripts measure the canvas or hit areas. */
-#workspace main:has(#wz-panel:not([hidden])){grid-template-columns:minmax(0,1fr) min(45%,810px);transition:none}
+#workspace main:has(#wz-panel:not([hidden])){grid-template-columns:minmax(0,1fr) min(45%,810px)}
 #wz-panel{grid-area:2/2;container:preview / inline-size;min-width:0;min-height:0;display:flex;flex-direction:column;background:var(--surface);border-left:1px solid var(--rim);font:12px/1.5 var(--sans);color:var(--sub);overflow:hidden}
 #wz-panel.expanded,#wz-preview-header.expanded{grid-column:1/-1;z-index:6;border:0}
 @container desk (max-width:810px){
@@ -87,9 +87,6 @@
 #wz-folder svg,#wz-menu svg,#wz-tabs svg,.wz-trace svg{flex:none;color:var(--quiet)}
 #wz-folder svg:last-child{width:11px}
 #wz-recent{max-height:22vh;overflow:auto}
-#wz-agent{margin-top:4px;border-top:1px solid var(--line)}
-#wz-agent:after{content:'Off';margin-left:auto;font-size:11px;color:var(--quiet)}
-#wz-agent[aria-pressed=true]:after{content:'On';color:var(--ink)}
 #wz-review{width:min(980px,92vw);max-height:90vh;background:var(--surface);border:1px solid var(--edge);color:var(--ink);padding:20px;border-radius:16px}
 #wz-review h3{margin:0}
 #wz-review p{overflow-wrap:anywhere;color:var(--sub);font-size:12px}

@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 
-ALL_SMS = (75, 86, 89, 120)
+ALL_SMS = (75, 80, 86, 89, 90, 120)
 RTX_SMS = (75, 86, 89, 120)
 
 

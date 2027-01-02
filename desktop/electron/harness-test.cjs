@@ -6,7 +6,7 @@ const story=live&&process.argv.includes('--story-check');
 const repair=story&&process.argv.includes('--replay-check');
 const probeStream=story&&process.argv.includes('--stream-check');
 const web=story&&process.argv.includes('--web-check');
-const tag=process.argv.includes('--interaction-check')?'interaction-qa':web?'web-live':probeStream?'stream-live':repair?'replay-live':story?'story-live':process.argv.includes('--project-check')?'project-live':live?'agent-live':'agent-qa';
+const tag=process.argv.includes('--permissions-check')?'permission-qa':process.argv.includes('--interaction-check')?'interaction-qa':web?'web-live':probeStream?'stream-live':repair?'replay-live':story?'story-live':process.argv.includes('--project-check')?'project-live':live?'agent-live':'agent-qa';
 const log=path.join(out,tag+'.txt');
 const note=text=>fs.appendFileSync(log,text+'\n');
 exports.run=async win=>{
@@ -446,6 +446,62 @@ async function fixtures({js,check,shot,click,send,until,reload,pause,win,headers
     await js("document.querySelector('#approval-modes [data-mode="+mode+"]:enabled').click()");
     await until("document.documentElement.dataset.approval==='"+mode+"'");
   }
+  if(process.argv.includes('--permissions-check')){
+    await until("document.querySelector('#wz-permissions button:enabled') && document.querySelector('#wz-agent[aria-pressed=true]')");
+    const value=async key=>{
+      await click('wz-tools');
+      await until("document.querySelector('#wz-tool-menu:popover-open')");
+      await js("document.querySelector('[data-permission="+key+"]').click()");
+      await until("!document.querySelector('#wz-tool-menu:popover-open') && document.documentElement.dataset.approval==='"+key+"'");
+      await check("document.querySelector('#approval-modes [aria-pressed=true]').dataset.mode==='"+key+"'");
+      await check("window.wizzaHost.approvalMode().then(m=>m==='"+key+"')");
+    };
+    await check("!document.querySelector('.composer [data-settings]') && document.querySelector('#attachFiles+#wz-chat-mode') && !!document.querySelector('#quickToggle')");
+    await check("document.querySelectorAll('#wz-permissions button').length===4");
+    await value('ask');
+    await js("(()=>{const e=document.getElementById('chatInput');e.value='Keep this draft';e.dispatchEvent(new Event('input'))})()");
+    const pickChat=async id=>{
+      await click('wz-chat-mode');
+      await until("document.querySelector('#wz-mode-menu:popover-open')");
+      await check("document.querySelectorAll('#wz-mode-menu button').length===2 && document.querySelectorAll('#wz-mode-menu [aria-pressed=true]').length===1");
+      await click(id);
+      await check("!document.querySelector('#wz-mode-menu:popover-open') && document.querySelector('#wz-chat-mode span').textContent==='"+(id==='wz-chat'?'Chat':'Agent')+"'");
+    };
+    await click('wz-chat-mode');await shot('chat-dropdown');await click('wz-chat-mode');
+    await pickChat('wz-chat');await pickChat('wz-chat');
+    await check("localStorage['wizza.agent']==='off' && document.querySelector('#wz-chat[aria-pressed=true]') && document.querySelector('#chatInput').value==='Keep this draft'");
+    await shot('mode-chat');
+    await value('smart-auto');
+    await check("document.querySelector('#wz-tools span').textContent==='Smart Auto' && document.querySelector('#wz-chat').getAttribute('aria-pressed')==='true'");
+    await pickChat('wz-agent');await pickChat('wz-agent');
+    await check("localStorage['wizza.agent']==='on' && document.querySelector('#wz-tools span').textContent==='Smart Auto' && document.querySelector('#chatInput').value==='Keep this draft'");
+    await js("(()=>{const e=document.getElementById('chatInput');e.value='';e.dispatchEvent(new Event('input'))})()");
+    await shot('mode-agent');
+    await click('wz-tools');await shot('permissions');
+    await check("!document.querySelector('#wz-tool-menu small,#wz-tool-menu p') && document.querySelector('#wz-tool-menu').offsetHeight<160");
+    await check("Array.from(document.querySelectorAll('#wz-permissions button'),b=>b.textContent).join(',')==='Ask,Smart Auto,Auto,Full Access'");
+    await check("(()=>{const m=document.querySelector('#wz-tool-menu').getBoundingClientRect();return m.left>=0&&m.top>=0&&m.right<=innerWidth&&m.bottom<=innerHeight})()");
+    await click('wz-manage');await until("document.querySelector('#pref-agent').checked");
+    await chooseMode('auto');await click('pref-back');
+    await check("document.querySelector('#wz-tools span').textContent==='Auto'");
+    await value('full-access');
+    await pickChat('wz-chat');
+    await check("document.querySelector('#wz-tools span').textContent==='Full Access'");
+    await reload();
+    await until("document.querySelector('#wz-chat[aria-pressed=true]') && document.querySelector('#wz-tools span').textContent==='Full Access'");
+    await check("window.wizzaHost.approvalMode().then(m=>m==='full-access')");
+    win.setSize(800,570);await pause(380);
+    await click('wz-tools');await shot('permissions-small');
+    await check("(()=>{const m=document.querySelector('#wz-tool-menu').getBoundingClientRect();return m.left>=0&&m.top>=document.getElementById('windowBar').offsetHeight&&m.right<=innerWidth&&m.bottom<=innerHeight})()");
+    await click('wz-tools');
+    await value('auto');await value('ask');
+    await click('wz-agent');
+    await js("document.querySelector('[data-appearance=light]').click()");
+    await click('wz-tools');await shot('permissions-light');
+    await check("['.composer .controls','#wz-footer','#wz-tool-menu'].every(s=>{const e=document.querySelector(s);return e.scrollWidth<=e.clientWidth+1;})");
+    await click('wz-tools');await js("document.querySelector('[data-appearance=dark]').click()");
+    return;
+  }
   if(process.argv.includes('--interaction-check')){
     await click('btnNewChat');
     await js('window.testMotion=true;('+install.toString()+')()');
@@ -616,7 +672,7 @@ async function fixtures({js,check,shot,click,send,until,reload,pause,win,headers
   await send('Change Start to Begin.');
   await check("document.querySelector('#wz-todo').hidden");
   await check("requests[5].messages.at(-1).content.includes('Start') && window.wizzaUI.session().messages.at(-1).run.files[0].content.includes('Begin')");
-  await click('wz-agent');
+  await click('wz-chat-mode');await click('wz-chat');
   await send('Show a code block.');
   await check("!requests[7].tools && requests[7].messages[0].role==='user'");
   await js("Array.from(document.querySelectorAll('.wz-artifact .wz-open')).at(-1).click()");
@@ -723,9 +779,9 @@ async function fixtures({js,check,shot,click,send,until,reload,pause,win,headers
   await js(tryCommand);
   await check("Promise.race([window.qaFullCommand.then(r=>r.automatic && r.code===0 && r.text.trim()==='54321'),new Promise(resolve=>setTimeout(()=>resolve(false),7000))])");
   await click('wz-tools');await pause(2500);await shot('full-menu');
-  await click('wz-return-ask');
+  await js("document.querySelector('[data-permission=ask]').click()");
   await until("document.documentElement.dataset.approval==='ask'");
-  await check("document.querySelector('#wz-tools span').textContent==='Tools' && document.querySelector('#wz-return-ask').hidden");
+  await check("document.querySelector('#wz-tools span').textContent==='Ask' && document.querySelector('[data-permission=ask]').getAttribute('aria-pressed')==='true'");
   await click('wz-tools');
   await js(tryCommand);
   await until("document.querySelector('#approval-card').open");

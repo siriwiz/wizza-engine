@@ -17,16 +17,18 @@ __global__ void muse_gate_mma(W gate,W up,const Act *act,float *yg,float *yu,int
     const unsigned *mask=reinterpret_cast<const unsigned*>(ksigns_mask);
     for(int blk=sk;blk<nb;blk+=2) {
         const byte_t *p=base+blk*2368;
-        const unsigned *words=reinterpret_cast<const unsigned*>(p)+row;
+        const uint2 *u64=reinterpret_cast<const uint2*>(p)+row;
         const float bd=fp16_to_fp32(__ldg(reinterpret_cast<const uint16_t*>(p+2304)+row))*0.25f;
-        const unsigned sc[2]={__ldg(words+512),__ldg(words+544)};
+        const uint2 sc2=__ldg(&u64[8*32]);
+        const unsigned sc[2]={sc2.x,sc2.y};
 #pragma unroll 1
         for(int u=0;u<8;u++) {
             const unsigned pair_sc=(sc[u>>2]>>(8*(u&3)))&255;
             const Act *a=act+size_t(blk*8+u)*ACT_T_STRIDE;
+            const uint2 pair=__ldg(&u64[u*32]);
 #pragma unroll
             for(int half_i=0;half_i<2;++half_i) {
-                const unsigned packed=__ldg(words+(2*u+half_i)*32);
+                const unsigned packed=half_i?pair.y:pair.x;
                 const unsigned code=(packed>>(16*(x>>1)))&65535;
                 const unsigned bits=__ldg(lut+2*(code&511)+(x&1));
                 const unsigned signs=__ldg(mask+2*(code>>9)+(x&1));

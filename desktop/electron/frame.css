@@ -181,7 +181,6 @@ body{background:var(--shell);overflow:hidden}
 #msgEditor footer{display:flex;justify-content:flex-end;gap:8px}
 #msgEditor button{padding:8px 14px;font-size:13px;background:var(--side);border-radius:9px;font-weight:550}
 #msgEditor button[value=apply]{background:var(--key);color:#142100}
-#msgEditor.remove button[value=apply]{background:#c44136;color:white}
 #msgEditor button:hover{filter:brightness(1.12)}
 
 #quickPanel #lanAccess{display:grid;gap:9px;padding-bottom:16px;margin-bottom:18px;border-bottom:1px solid var(--tone);min-width:0;grid-template-columns:minmax(0,1fr)}

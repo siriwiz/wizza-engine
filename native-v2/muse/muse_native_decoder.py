@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ctypes as c
 import datetime
+import heapq
 import json
 import math
 import os
@@ -753,6 +754,33 @@ class MuseDecoder:
         L.ms_run.argtypes = [ptr, c.c_int, c.c_int]
         L.ms_batch.argtypes = [ptr, ptr, c.c_int, c.c_int, ptr, ptr]
         L.ms_commit.argtypes = [ptr, c.c_int]
+        self.has_commit_async = hasattr(L, "ms_commit_async")
+        if self.has_commit_async:
+            L.ms_commit_async.argtypes = [ptr, c.c_int]
+            L.ms_commit_async.restype = c.c_int
+        self.has_greedy_step = hasattr(L, "ms_spec_step_greedy")
+        if self.has_greedy_step:
+            L.ms_spec_step_greedy.argtypes = [ptr, ptr, c.c_int, ptr]
+            L.ms_spec_step_greedy.restype = c.c_int
+        self.has_tree_v2 = hasattr(L, "ms_set_tree") and hasattr(L, "ms_commit_path")
+        if self.has_tree_v2:
+            L.ms_set_tree.argtypes = [ptr, c.c_int, ptr, ptr, c.c_int]
+            L.ms_set_tree.restype = c.c_int
+            L.ms_commit_path.argtypes = [ptr, c.c_int, ptr]
+            L.ms_commit_path.restype = c.c_int
+        self.has_cpp_round = hasattr(L, "ms_tree_round")
+        if self.has_cpp_round:
+            L.ms_tree_round.argtypes = [
+                ptr, c.c_int, c.c_int, c.c_int,
+                c.c_float, c.c_int, c.c_float, c.c_float,
+                c.c_uint64, c.c_uint64,
+                ptr, c.c_int, c.c_int,
+                ptr, ptr, ptr, ptr,
+            ]
+            L.ms_tree_round.restype = c.c_int
+            if hasattr(L, "ms_last_ngram_len"):
+                L.ms_last_ngram_len.argtypes = [ptr]
+                L.ms_last_ngram_len.restype = c.c_int
         L.ms_propose.argtypes = [ptr, c.c_int, c.c_int, ptr, ptr]
         self.has_propose_walk = hasattr(L, "ms_propose_walk")
         if self.has_propose_walk:
@@ -851,6 +879,7 @@ class MuseDecoder:
             L.ms_dense_batch.argtypes = [ptr]
             self.max_batch = L.ms_dense_batch(self.p)
         self.dense = DensePolicy("off",False,False,0)
+        self._tree_v2_stats = {"rounds": 0, "accepted": 0, "offered": 0}
         self.dense_api = all(hasattr(L, name) for name in
                              ("ms_dense_plan","ms_dense_leaf","ms_dense_verify"))
         if self.dense_api:
@@ -892,9 +921,9 @@ class MuseDecoder:
             return "q8_0" if self.has_kv_mode else "f16"
         if raw in ("f16", "fp16", "0", "off"):
             return "f16"
-        if not self.has_kv_mode or self.context <= 65536:
+        if not self.has_kv_mode or self.context < 16384:
             return "f16"
-        # Auto-switch Global KV to Q8_0 on <20 GiB GPUs above 64K context (0-spill 256K!)
+        # Auto-switch Global KV to Q8_0 on <10 GiB GPUs at >=16K or <20 GiB GPUs above 64K (0-spill 256K!).
         try:
             cuda = c.CDLL("nvcuda.dll" if os.name == "nt" else "libcuda.so.1")
             if cuda.cuInit(0) == 0:
@@ -902,7 +931,9 @@ class MuseDecoder:
                 if cuda.cuDeviceGet(c.byref(dev), 0) == 0:
                     total = c.c_size_t(0)
                     if cuda.cuDeviceTotalMem_v2(c.byref(total), dev) == 0:
-                        if 0 < total.value < int(20 * (1024 ** 3)):
+                        if 0 < total.value < int(10 * (1024 ** 3)) and self.context >= 16384:
+                            return "q8_0"
+                        if 0 < total.value < int(20 * (1024 ** 3)) and self.context > 65536:
                             return "q8_0"
         except Exception:
             pass
@@ -998,6 +1029,120 @@ class MuseDecoder:
                 draft_qs.append((cands.copy(), q))
         return proposed, draft_qs
 
+    @staticmethod
+    def _build_adaptive_tree(
+        anchor_tok: int,
+        cands: np.ndarray,
+        scores: np.ndarray,
+        *,
+        max_nodes: int,
+        max_depth: int,
+        temp: float,
+        sampled: bool,
+        draft_rng: np.random.Generator,
+    ):
+        """Build a probability-ranked 16-node multi-depth adaptive tree from DFlash2 lattice.
+        Node 0 is the anchor token (depth=0). Every expanded parent u attaches its first child
+        sampled from q_u (or argmax if greedy) and additional distinct top-q siblings, yielding
+        deep chains on high-confidence JSON and branching trees on prose/code/Thai.
+        Returns (tokens, depths, masks, children_of, first_q_of).
+        """
+        n_draft = int(cands.shape[0])
+        depth_cap = min(max_depth, n_draft)
+        tokens = [int(anchor_tok)]
+        depths = [0]
+        masks = [1]
+        pred_idx = [0]
+        cum_p = [1.0]
+        children_of: dict[int, list[tuple[int, int]]] = {0: []}  # slot -> [(child_slot, tok_id), ...]
+        first_q_of: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+        rank_lists: dict[int, tuple[list[int], np.ndarray]] = {}  # parent -> (ordered cand indices, q)
+        next_rank: dict[int, int] = {}
+
+        def _node_q(u: int):
+            if u in first_q_of:
+                return rank_lists[u]
+            r = depths[u]
+            c_row = cands[r]
+            sc = scores[r, pred_idx[u]]
+            if not sampled:
+                order = [int(k) for k in np.argsort(-sc, kind="stable")]
+                q = np.zeros(len(c_row), dtype=np.float64)
+                q[order[0]] = 1.0
+                first_k = order[0]
+            else:
+                sc64 = sc.astype(np.float64)
+                exps = np.exp((sc64 - float(sc64.max())) / temp)
+                q = exps / float(exps.sum())
+                id_ord = np.argsort(c_row)
+                u_draw = float(draft_rng.random())
+                acc = 0.0
+                first_k = int(sc.argmax())
+                for k in id_ord:
+                    acc += float(q[k])
+                    if u_draw < acc:
+                        first_k = int(k)
+                        break
+                order = [first_k] + [int(k) for k in np.argsort(-q, kind="stable") if int(k) != first_k]
+            # Deduplicate token IDs in order
+            seen = set()
+            uniq_order = []
+            for k in order:
+                tid = int(c_row[k])
+                if tid not in seen:
+                    seen.add(tid)
+                    uniq_order.append(k)
+            first_q_of[u] = (c_row.copy(), q)
+            rank_lists[u] = (uniq_order, q)
+            next_rank[u] = 0
+            return rank_lists[u]
+
+        # Max-heap via negated priority: (-priority, parent_slot, is_first, cand_k)
+        heap: list[tuple[float, int, int, int]] = []
+        if depth_cap >= 1:
+            ord0, q0 = _node_q(0)
+            if ord0:
+                k0 = ord0[0]
+                heapq.heappush(heap, (-(1.0 + float(q0[k0])), 0, 1, k0))
+                next_rank[0] = 1
+
+        while heap and len(tokens) < max_nodes:
+            _, parent, is_first, k = heapq.heappop(heap)
+            r = depths[parent]
+            tok_id = int(cands[r, k])
+            q_parent = rank_lists[parent][1]
+            slot = len(tokens)
+            tokens.append(tok_id)
+            depths.append(r + 1)
+            masks.append(masks[parent] | (1 << slot))
+            pred_idx.append(k)
+            p_here = cum_p[parent] * float(q_parent[k])
+            cum_p.append(p_here)
+            children_of[parent].append((slot, tok_id))
+            children_of[slot] = []
+
+            # Schedule next sibling of parent (if branching helps)
+            p_ord = rank_lists[parent][0]
+            nr = next_rank[parent]
+            if nr < len(p_ord) and len(children_of[parent]) < 4:
+                ks = p_ord[nr]
+                next_rank[parent] = nr + 1
+                sib_p = cum_p[parent] * float(q_parent[ks])
+                if sib_p >= 0.04:
+                    heapq.heappush(heap, (-sib_p, parent, 0, ks))
+
+            # Schedule first child of newly created node
+            if r + 1 < depth_cap:
+                c_ord, c_q = _node_q(slot)
+                if c_ord:
+                    kc = c_ord[0]
+                    next_rank[slot] = 1
+                    # Keep primary chain momentum while still letting strong siblings beat weak deep tails
+                    boost = 1.0 if (is_first and p_here >= 0.25) else 0.0
+                    heapq.heappush(heap, (-(p_here * max(float(c_q[kc]), 0.15) + boost * 0.15), slot, 1 if is_first else 0, kc))
+
+        return tokens, depths, masks, children_of, first_q_of
+
     def tokens(
         self,
         ids: list[int],
@@ -1051,6 +1196,28 @@ class MuseDecoder:
         self.dense = DensePolicy(mode, self.has_tc, self.spilled_layers, len(ids))
         self.dense.short &= self.n_vocab > 65536
         self.dense.wide = self.dense.tree and hasattr(self.lib, "ms_dense_max_tree") and self.lib.ms_dense_max_tree() == 16
+        shortlist_all = (
+            self._env("WIZZA_MUSE_SHORTLIST", "0").strip().lower() not in ("0", "false", "off", "no")
+            and self.dense_api and self.has_draft and not self.spilled_layers and self.n_vocab > 65536
+        )
+        tree_v2_on = (
+            self._env("WIZZA_MUSE_TREE_V2", "1").strip().lower() not in ("0", "false", "off", "no")
+            and self.has_tree_v2 and self.has_tc and not self.spilled_layers
+            and self.has_draft and self.exec_lib is self.lib and not penalties
+            and self.max_draft >= 3
+        )
+        cpp_round_on = (
+            tree_v2_on and self.has_cpp_round
+            and self._env("WIZZA_MUSE_CPP_ROUND", "1").strip().lower() not in ("0", "false", "off", "no")
+        )
+        self._tree_v2_stats["ema_acc"] = 1.5
+        self._tree_v2_stats["last_acc"] = 0.0
+        eos_arr = (c.c_int * max(1, len(eos_set)))(*sorted(eos_set)) if eos_set else (c.c_int * 1)()
+        eos_cnt = len(eos_set)
+        cpp_out_toks = (c.c_int * 16)()
+        cpp_n_toks = c.c_int(0)
+        cpp_acc = c.c_int(0)
+        cpp_rows = c.c_int(0)
         compact = False
         if self.dense_api and self.has_draft:
             self.check(self.lib.ms_dense_plan(self.p,None,0))
@@ -1181,6 +1348,11 @@ class MuseDecoder:
                 ng_map[(ng_seq[idx_n], ng_seq[idx_n + 1], ng_seq[idx_n + 2], ng_seq[idx_n + 3])] = idx_n + 4
 
         # 2. Decode Loop (Target-only + optional lossless N-gram OR Native DFlash2 + Rejection Sampling)
+        shortlist_rounds = 0
+        if shortlist_all:
+            tiles = DensePolicy.tiles(ids[-4096:], self.n_vocab)
+            compact = bool(self.check(self.lib.ms_dense_plan(self.p, tiles.ctypes.data, len(tiles))))
+            shortlist_all = compact
         while len(out) < max_new:
             if cancel and cancel.is_set():
                 self.finish = "cancelled"
@@ -1376,11 +1548,245 @@ class MuseDecoder:
 
             # DFlash2 Speculative Round
             t_round = time.perf_counter()
+            if shortlist_all:
+                if shortlist_rounds > 0 and (shortlist_rounds & 15) == 0:
+                    tiles = DensePolicy.tiles(ids[-2048:] + out[-2048:], self.n_vocab)
+                    compact = bool(self.check(self.lib.ms_dense_plan(self.p, tiles.ctypes.data, len(tiles))))
+                    shortlist_all = compact
+                shortlist_rounds += 1
+
+            if cpp_round_on and room >= 4:
+                ema_acc = float(self._tree_v2_stats.get("ema_acc", 1.5))
+                last_acc = float(self._tree_v2_stats.get("last_acc", 0.0))
+                if room >= 16 and (self.pacer.width >= 7 or last_acc >= 2.0):
+                    n_nodes_cap = 16
+                elif ema_acc < 0.35 and last_acc < 1.0:
+                    n_nodes_cap = 4
+                else:
+                    n_nodes_cap = 8
+                n_depth_cap = min(self.max_draft, room - 1, n_nodes_cap - 1)
+                self.current_window = n_depth_cap
+                s_lo = int(rng.integers(1, (1 << 63) - 1)) if sampled else 0
+                s_hi = int(draft_rng.integers(1, (1 << 63) - 1)) if sampled else 0
+                self.check(self.lib.ms_tree_round(
+                    self.p, int(tok), int(n_nodes_cap), int(n_depth_cap),
+                    float(temp if sampled else 0.0), int(top_k if sampled else 1), float(top_p), float(min_p),
+                    s_lo, s_hi,
+                    eos_arr, eos_cnt, int(room),
+                    cpp_out_toks, c.byref(cpp_n_toks), c.byref(cpp_acc), c.byref(cpp_rows),
+                ))
+                n_emit = int(cpp_n_toks.value)
+                round_accepted = int(cpp_acc.value)
+                used_rows = int(cpp_rows.value)
+                round_tokens = [int(cpp_out_toks[i]) for i in range(n_emit)]
+                self.verify_batches += 1
+                self.offered += max(used_rows - 1, 0)
+                self.accepted += round_accepted
+                committed.append(tok)
+                if round_accepted > 0:
+                    committed.extend(round_tokens[:round_accepted])
+                self._tree_v2_stats["rounds"] += 1
+                self._tree_v2_stats["accepted"] += round_accepted
+                self._tree_v2_stats["offered"] += max(used_rows - 1, 0)
+                self._tree_v2_stats["last_acc"] = float(round_accepted)
+                self._tree_v2_stats["ema_acc"] = 0.7 * ema_acc + 0.3 * float(round_accepted)
+                elapsed = time.perf_counter() - t_round
+                self.pacer.observe(n_depth_cap, round_accepted, elapsed)
+                for emitted in round_tokens:
+                    if emitted in eos_set:
+                        self.finish = "stop"
+                        _save_turn_snap()
+                        return
+                    out.append(emitted)
+                    tok = emitted
+                    yield emitted
+                    if len(out) >= max_new:
+                        _save_turn_snap()
+                        return
+                continue
+
+            if tree_v2_on and room >= 8:
+                # Adaptive node budget: 8 nodes on low-predictability prose/Thai/code (fast ~35ms),
+                # escalating smoothly to 16 nodes on high-predictability JSON/code (144-173 tok/s!).
+                use_wide = (room >= 16) and (self.pacer.width >= 7 or self._tree_v2_stats.get("last_acc", 0.0) >= 2.0)
+                n_nodes_cap = 16 if use_wide else 8
+                n_prop = min(self.max_draft, room - 1, 15 if n_nodes_cap == 16 else 7)
+                self.current_window = n_prop
+                self.check(self.lib.ms_propose(
+                    self.p, tok, n_prop, self._cands.ctypes.data, self._scores.ctypes.data
+                ))
+                t_toks, t_depths, t_masks, children_of, first_q_of = self._build_adaptive_tree(
+                    tok, self._cands[:n_prop], self._scores[:n_prop],
+                    max_nodes=n_nodes_cap, max_depth=n_prop,
+                    temp=max(temp, 1e-6), sampled=sampled, draft_rng=draft_rng,
+                )
+                rows = len(t_toks)
+                if rows not in (4, 8, 16):
+                    # Pad to next captured graph size (8 or 16) with harmless depth-1 duplicates of root's first child
+                    target_sz = 4 if rows <= 4 else (8 if rows <= 8 else 16)
+                    pad_tok = t_toks[1] if len(t_toks) > 1 else tok
+                    while len(t_toks) < target_sz:
+                        s_i = len(t_toks)
+                        t_toks.append(pad_tok)
+                        t_depths.append(1)
+                        t_masks.append(1 | (1 << s_i))
+                    rows = target_sz
+                c_depths = (c.c_int * rows)(*t_depths)
+                c_masks = (c.c_uint16 * rows)(*t_masks)
+                batch_in = (c.c_int * rows)(*t_toks)
+                defer = use_gpu_filter and sampled
+                self.check(self.lib.ms_set_tree(self.p, rows, c_depths, c_masks, int(defer)))
+                self.offered += rows - 1
+                if not sampled and self.has_greedy_step:
+                    self.check(self.lib.ms_spec_step_greedy(self.p, batch_in, rows, self._winners))
+                else:
+                    self.check(self.lib.ms_batch(self.p, batch_in, rows, 1, self._winners, None))
+                self.verify_batches += 1
+                if use_gpu_filter:
+                    self.check(self.lib.ms_sample_filter(
+                        self.p, rows, temp, top_k, min_p, need_full_sum,
+                        self._sf_counts.ctypes.data, self._sf_sums.ctypes.data,
+                        self._sf_ids.ctypes.data, self._sf_vals.ctypes.data,
+                    ))
+
+                # Walk verified tree along accepted path (100% lossless!)
+                round_tokens: list[int] = []
+                path_slots: list[int] = [0]
+                round_accepted = 0
+                hit_stop = False
+                cur = 0
+                while True:
+                    ch = children_of.get(cur) or []
+                    if not sampled:
+                        tgt = int(self._winners[cur])
+                        matched_slot = -1
+                        for c_slot, c_tok in ch:
+                            if c_tok == tgt:
+                                matched_slot = c_slot
+                                break
+                        round_tokens.append(tgt)
+                        if tgt in eos_set:
+                            hit_stop = True
+                            break
+                        if matched_slot >= 0 and len(round_tokens) < room:
+                            round_accepted += 1
+                            path_slots.append(matched_slot)
+                            cur = matched_slot
+                            continue
+                        break
+                    else:
+                        p_ids, p_probs = self._sample_single_row(
+                            cur, rows, temp=temp, top_k=top_k, top_p=top_p, min_p=min_p,
+                            use_gpu_filter=use_gpu_filter, penalties=False, history=[],
+                            rep_pen=1.0, freq_pen=0.0, pres_pen=0.0, rng=rng,
+                        )
+                        if not ch:
+                            bonus = int(rng.choice(p_ids, p=p_probs))
+                            round_tokens.append(bonus)
+                            if bonus in eos_set:
+                                hit_stop = True
+                            break
+                        # 1) Exact Leviathan test on first child c0 (sampled from q_cur!)
+                        c0_slot, x0 = ch[0]
+                        q_ids, q_probs = first_q_of[cur]
+                        p_map = {int(tid): i for i, tid in enumerate(p_ids)}
+                        p_i0 = p_map.get(x0)
+                        p_x0 = float(p_probs[p_i0]) if p_i0 is not None else 0.0
+                        q_idx = np.flatnonzero(q_ids == x0)
+                        q_x0 = float(q_probs[q_idx[0]]) if len(q_idx) else 0.0
+                        if p_x0 > 0.0 and (p_x0 >= q_x0 or float(rng.random()) * q_x0 < p_x0):
+                            round_tokens.append(x0)
+                            if x0 in eos_set:
+                                hit_stop = True
+                                break
+                            if len(round_tokens) < room:
+                                round_accepted += 1
+                                path_slots.append(c0_slot)
+                                cur = c0_slot
+                                continue
+                            break
+                        # 2) Rejected x0 -> exact normalized residual r = max(0, p - q_cur)
+                        res = p_probs.copy()
+                        q_map = {int(tid): float(qp) for tid, qp in zip(q_ids, q_probs)}
+                        for idx_k, tid in enumerate(p_ids):
+                            qv = q_map.get(int(tid))
+                            if qv is not None:
+                                res[idx_k] = max(0.0, res[idx_k] - qv)
+                        rs = float(res.sum())
+                        if rs <= 1e-12:
+                            res = p_probs.copy()
+                            rs = float(res.sum())
+                        # 3) Exact without-replacement verification on sibling branches c1..cm against r!
+                        picked_sib = -1
+                        picked_tok = -1
+                        for cs, xs in ch[1:]:
+                            idx_s = p_map.get(xs)
+                            if idx_s is None or rs <= 1e-12:
+                                continue
+                            rk = float(res[idx_s])
+                            if rk <= 0.0:
+                                continue
+                            if float(rng.random()) * rs < rk:
+                                picked_sib = cs
+                                picked_tok = xs
+                                break
+                            rs -= rk
+                            res[idx_s] = 0.0
+                        if picked_sib >= 0:
+                            round_tokens.append(picked_tok)
+                            if picked_tok in eos_set:
+                                hit_stop = True
+                                break
+                            if len(round_tokens) < room:
+                                round_accepted += 1
+                                path_slots.append(picked_sib)
+                                cur = picked_sib
+                                continue
+                            break
+                        if rs > 1e-12:
+                            rep_tok = int(rng.choice(p_ids, p=res / rs))
+                        else:
+                            rep_tok = int(rng.choice(p_ids, p=p_probs))
+                        round_tokens.append(rep_tok)
+                        if rep_tok in eos_set:
+                            hit_stop = True
+                        break
+
+                n_commit = len(path_slots)
+                c_slots = (c.c_int * n_commit)(*path_slots)
+                self.check(self.lib.ms_commit_path(self.p, n_commit, c_slots))
+                committed.append(tok)
+                if n_commit > 1:
+                    committed.extend(round_tokens[:n_commit - 1])
+                self.accepted += round_accepted
+                self._tree_v2_stats["rounds"] += 1
+                self._tree_v2_stats["accepted"] += round_accepted
+                self._tree_v2_stats["offered"] += rows - 1
+                self._tree_v2_stats["last_acc"] = float(round_accepted)
+                elapsed = time.perf_counter() - t_round
+                self.pacer.observe(n_prop, round_accepted, elapsed)
+                for emitted in round_tokens:
+                    if emitted in eos_set:
+                        self.finish = "stop"
+                        _save_turn_snap()
+                        return
+                    out.append(emitted)
+                    tok = emitted
+                    yield emitted
+                    if len(out) >= max_new:
+                        _save_turn_snap()
+                        return
+                if hit_stop:
+                    self.finish = "stop"
+                    _save_turn_snap()
+                    return
+                continue
+
             n_draft = min(self.pacer.width, self.max_draft, room - 1)
             self.current_window = n_draft
             arm = self.dense.plan(n_draft, n_prompt + len(out))
             if room < (16 if arm & 4 else 8): arm = 0
-            if compact != bool(arm & 1):
+            if not shortlist_all and compact != bool(arm & 1):
                 tiles = DensePolicy.tiles(ids[-4096:]+out[-4096:],self.n_vocab) if arm & 1 else None
                 compact = bool(self.check(self.lib.ms_dense_plan(
                     self.p,tiles.ctypes.data if tiles is not None else None,
@@ -1425,8 +1831,11 @@ class MuseDecoder:
             if leaves or defer:
                 self.check(self.lib.ms_dense_verify(self.p,int(bool(leaves)),int(defer)))
             self.dense.branches += int(bool(leaves))
-            self.check(self.exec_lib.ms_batch(self.exec_ctx, batch_in, rows, 1,
-                                              self._winners, None))
+            if not sampled and not leaves and self.has_greedy_step and self.exec_lib is self.lib:
+                self.check(self.lib.ms_spec_step_greedy(self.p, batch_in, rows, self._winners))
+            else:
+                self.check(self.exec_lib.ms_batch(self.exec_ctx, batch_in, rows, 1,
+                                                  self._winners, None))
             self.verify_batches += 1
 
             if use_gpu_filter:
@@ -1557,7 +1966,10 @@ class MuseDecoder:
                     break
             # Commit accepted prefix (+ 1 for anchor!) into target & draft KV
             n_commit = len(round_tokens)
-            self.check(self.exec_lib.ms_commit(self.exec_ctx, n_commit))
+            if self.has_commit_async and self.exec_lib is self.lib:
+                self.check(self.lib.ms_commit_async(self.p, n_commit))
+            else:
+                self.check(self.exec_lib.ms_commit(self.exec_ctx, n_commit))
             committed.append(tok)
             if n_commit > 1:
                 committed.extend(round_tokens[:-1])

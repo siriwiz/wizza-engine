@@ -300,6 +300,185 @@ __global__ void draft_noncausal_swa_attn_quant(const float *q,
 }
 
 // ============================================================================
+// Cooperative Split-K Multi-Token Draft Non-Causal SWA GQA 4:1 Attention!
+// Grid: (n_splits=8, n_head_kv=8, (B+7)/8), Block: 256 threads (8 warps).
+// Each warp owns 1 token t and ALL 4 Q heads for kv -> reads 42 MB draft KV ring
+// ONCE (B<=8) or TWICE (B=16) instead of 16x (671 MB!), across 64-128 CTAs!
+// Uses dead `o_buf` (max 2.0 MB <= 5.0 MB) + `split_m` + `split_l` (0 extra VRAM!).
+// ============================================================================
+__global__ void __launch_bounds__(256, 2) draft_noncausal_swa_attn_split(
+    const float *__restrict__ q,
+    const half *__restrict__ k_cache, const half *__restrict__ v_cache,
+    const half *__restrict__ k_noise, const half *__restrict__ v_noise,
+    float *__restrict__ part_out, float *__restrict__ part_m, float *__restrict__ part_l,
+    const int *__restrict__ d_pos0, int B, int n_head_kv, int n_splits,
+    int n_swa, int draft_ring, float kq_scale) {
+    constexpr int TILE_K = 16;
+    __shared__ alignas(16) half sh_k[TILE_K][128];
+    __shared__ alignas(16) half sh_v[TILE_K][128];
+
+    const int sp = blockIdx.x;
+    const int kv = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int t = blockIdx.z * 8 + wid;
+    const bool valid_t = (t < B);
+
+    const int pos0 = *d_pos0;
+    const int pos_q = pos0 + t;
+    const int ctx_beg_t = (pos_q >= n_swa) ? (pos_q - n_swa + 1) : 0;
+    const int blk_lo = (pos0 >= n_swa) ? (pos0 - n_swa + 1) : 0;
+    const int ctx_len = max(0, pos0 - blk_lo);
+    const int n_tiles = (ctx_len + TILE_K - 1) / TILE_K;
+    const int tiles_per_sp = (n_tiles + n_splits - 1) / n_splits;
+    const int k_beg = blk_lo + sp * tiles_per_sp * TILE_K;
+    const int k_end = min(pos0, k_beg + tiles_per_sp * TILE_K);
+    const bool do_noise = (sp == n_splits - 1);
+    const int n_head = n_head_kv * 4;
+
+    if (k_beg >= k_end && !do_noise) {
+        if (valid_t && lane < 4) {
+            const size_t idx = (size_t(t) * n_head + (kv * 4 + lane)) * n_splits + sp;
+            part_m[idx] = -1e30f;
+            part_l[idx] = 0.f;
+        }
+        return;
+    }
+
+    float qv[4][4] = {};
+    if (valid_t) {
+#pragma unroll
+        for (int hq = 0; hq < 4; ++hq) {
+            const float *qp = q + size_t(t) * P + (kv * 4 + hq) * 128;
+#pragma unroll
+            for (int d = 0; d < 4; ++d) qv[hq][d] = qp[d * 32 + lane] * kq_scale;
+        }
+    }
+    float mv[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+    float lv[4] = {0.f, 0.f, 0.f, 0.f};
+    float ov[4][4] = {};
+
+    const int ld_r = tid >> 4;         // 0..15
+    const int ld_c = (tid & 15) << 3;  // 0, 8, ..., 120
+
+    // 1. Cooperative injected-ring context loop (1x uint4 load shared by 8 tokens x 4 Q heads!)
+    for (int p0 = k_beg; p0 < k_end; p0 += TILE_K) {
+        const int n_cur = min(TILE_K, k_end - p0);
+        if (ld_r < n_cur) {
+            const int slot = (p0 + ld_r) % draft_ring;
+            const size_t off = (size_t(slot) * n_head_kv + kv) * 128 + ld_c;
+            *reinterpret_cast<uint4 *>(&sh_k[ld_r][ld_c]) = __ldg(reinterpret_cast<const uint4 *>(k_cache + off));
+            *reinterpret_cast<uint4 *>(&sh_v[ld_r][ld_c]) = __ldg(reinterpret_cast<const uint4 *>(v_cache + off));
+        }
+        __syncthreads();
+        if (valid_t && p0 + n_cur > ctx_beg_t) {
+            const int r_beg = max(0, ctx_beg_t - p0);
+#pragma unroll 4
+            for (int r = r_beg; r < n_cur; ++r) {
+                const float k0 = __half2float(sh_k[r][lane]);
+                const float k1 = __half2float(sh_k[r][32 + lane]);
+                const float k2 = __half2float(sh_k[r][64 + lane]);
+                const float k3 = __half2float(sh_k[r][96 + lane]);
+                const float v0 = __half2float(sh_v[r][lane]);
+                const float v1 = __half2float(sh_v[r][32 + lane]);
+                const float v2 = __half2float(sh_v[r][64 + lane]);
+                const float v3 = __half2float(sh_v[r][96 + lane]);
+#pragma unroll
+                for (int hq = 0; hq < 4; ++hq) {
+                    const float s = sum(qv[hq][0] * k0 + qv[hq][1] * k1 + qv[hq][2] * k2 + qv[hq][3] * k3);
+                    const float nm = fmaxf(mv[hq], s);
+                    const float e = expf(-fabsf(mv[hq] - s));
+                    const float alpha = (mv[hq] >= s) ? 1.f : e;
+                    const float w = (s >= mv[hq]) ? 1.f : e;
+                    lv[hq] = lv[hq] * alpha + w;
+                    ov[hq][0] = fmaf(w, v0, ov[hq][0] * alpha);
+                    ov[hq][1] = fmaf(w, v1, ov[hq][1] * alpha);
+                    ov[hq][2] = fmaf(w, v2, ov[hq][2] * alpha);
+                    ov[hq][3] = fmaf(w, v3, ov[hq][3] * alpha);
+                    mv[hq] = nm;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    // 2. Final split appends all B non-causal noise tokens (shared across all 8 warps in SMEM!)
+    if (do_noise) {
+        if (ld_r < B) {
+            const size_t off = (size_t(ld_r) * n_head_kv + kv) * 128 + ld_c;
+            *reinterpret_cast<uint4 *>(&sh_k[ld_r][ld_c]) = __ldg(reinterpret_cast<const uint4 *>(k_noise + off));
+            *reinterpret_cast<uint4 *>(&sh_v[ld_r][ld_c]) = __ldg(reinterpret_cast<const uint4 *>(v_noise + off));
+        }
+        __syncthreads();
+        if (valid_t) {
+            for (int r = 0; r < B; ++r) {
+                const float k0 = __half2float(sh_k[r][lane]);
+                const float k1 = __half2float(sh_k[r][32 + lane]);
+                const float k2 = __half2float(sh_k[r][64 + lane]);
+                const float k3 = __half2float(sh_k[r][96 + lane]);
+                const float v0 = __half2float(sh_v[r][lane]);
+                const float v1 = __half2float(sh_v[r][32 + lane]);
+                const float v2 = __half2float(sh_v[r][64 + lane]);
+                const float v3 = __half2float(sh_v[r][96 + lane]);
+#pragma unroll
+                for (int hq = 0; hq < 4; ++hq) {
+                    const float s = sum(qv[hq][0] * k0 + qv[hq][1] * k1 + qv[hq][2] * k2 + qv[hq][3] * k3);
+                    const float nm = fmaxf(mv[hq], s);
+                    const float e = expf(-fabsf(mv[hq] - s));
+                    const float alpha = (mv[hq] >= s) ? 1.f : e;
+                    const float w = (s >= mv[hq]) ? 1.f : e;
+                    lv[hq] = lv[hq] * alpha + w;
+                    ov[hq][0] = fmaf(w, v0, ov[hq][0] * alpha);
+                    ov[hq][1] = fmaf(w, v1, ov[hq][1] * alpha);
+                    ov[hq][2] = fmaf(w, v2, ov[hq][2] * alpha);
+                    ov[hq][3] = fmaf(w, v3, ov[hq][3] * alpha);
+                    mv[hq] = nm;
+                }
+            }
+        }
+    }
+
+    if (!valid_t) return;
+#pragma unroll
+    for (int hq = 0; hq < 4; ++hq) {
+        const size_t idx = (size_t(t) * n_head + (kv * 4 + hq)) * n_splits + sp;
+        float *dst = part_out + idx * 128;
+#pragma unroll
+        for (int d = 0; d < 4; ++d) dst[d * 32 + lane] = ov[hq][d];
+        if (lane == 0) {
+            part_m[idx] = mv[hq];
+            part_l[idx] = lv[hq];
+        }
+    }
+}
+
+__global__ void draft_swa_reduce_quant(const float *__restrict__ part_out,
+                                       const float *__restrict__ part_m,
+                                       const float *__restrict__ part_l,
+                                       float *__restrict__ out_fp, Act *__restrict__ out_q,
+                                       int n_head, int n_splits, int write_fp) {
+    const int h = blockIdx.x;
+    const int t = blockIdx.y;
+    const int d = threadIdx.x; // 0..127
+    const size_t base = (size_t(t) * n_head + h) * n_splits;
+    float gm = -1e30f;
+    for (int sp = 0; sp < n_splits; ++sp) gm = fmaxf(gm, part_m[base + sp]);
+    float gl = 0.f, acc = 0.f;
+    for (int sp = 0; sp < n_splits; ++sp) {
+        const float l = part_l[base + sp];
+        if (l > 0.f) {
+            const float w = expf(part_m[base + sp] - gm);
+            gl += l * w;
+            acc = fmaf(part_out[(base + sp) * 128 + d], w, acc);
+        }
+    }
+    const float v = (gl > 0.f) ? (acc / gl) : 0.f;
+    if (write_fp && out_fp) out_fp[size_t(t) * P + h * 128 + d] = v;
+    quant_warp_write(v, out_q + size_t(h * 4 + (d >> 5)) * ACT_T_STRIDE + t, d & 31);
+}
+
+// ============================================================================
 // Exact 2-Stage GPU Top-16 for DFlash2 Selector Lattice
 // Finds the exact top-16 (token_id, logit) per row over V = 202,048 in ~18 us!
 // ============================================================================
@@ -346,13 +525,24 @@ __global__ void top16_stage1(const float *logits, CandPair *stage1_out, int voca
         }
     }
 
-    // Extract exact warp top-16 via 16 warp max-reductions
-    for (int k = 0; k < 16; ++k) {
-        CandPair cur = local[0];
-        int bj = 0;
+    // Stage 1: single-pass 4-register top-16 with early-skip running threshold (bit-exact vs full sort!)
+    // Extract exact warp top-16: avoid scanning untouched slots using a running warp cutoff?
+    // Even faster & 100% bit-exact: keep local[4] sorted descending once, then pop head in O(1)!
+    CandPair sorted[4];
 #pragma unroll
-        for (int j = 1; j < 4; ++j)
-            if (cand_better(local[j], cur)) { cur = local[j]; bj = j; }
+    for (int j = 0; j < 4; ++j) sorted[j] = local[j];
+#pragma unroll
+    for (int i = 0; i < 3; ++i) {
+#pragma unroll
+        for (int j = i + 1; j < 4; ++j) {
+            if (cand_better(sorted[j], sorted[i])) {
+                CandPair tmp = sorted[i]; sorted[i] = sorted[j]; sorted[j] = tmp;
+            }
+        }
+    }
+    int head_idx = 0;
+    for (int k = 0; k < 16; ++k) {
+        CandPair cur = (head_idx < 4) ? sorted[head_idx] : CandPair{-1e38f, -1};
         CandPair wmax = cur;
 #pragma unroll
         for (int off = 16; off; off >>= 1) {
@@ -362,22 +552,28 @@ __global__ void top16_stage1(const float *logits, CandPair *stage1_out, int voca
             if (cand_better(o, wmax)) wmax = o;
         }
         if (lane == 0) sh[wid * 16 + k] = wmax;
-        if (local[bj].id == wmax.id) local[bj] = {-1e38f, -1};
+        if (cur.id == wmax.id && head_idx < 4) ++head_idx;
     }
     __syncthreads();
 
-    // Warp 0 reduces 8*16 = 128 candidates (4 per lane) into block top-16
+    // Warp 0 reduces 8*16 = 128 candidates (4 sorted-ish per lane) into block top-16
     if (wid == 0) {
         CandPair fin[4];
 #pragma unroll
         for (int j = 0; j < 4; ++j) fin[j] = sh[lane + j * 32];
+#pragma unroll
+        for (int i = 0; i < 3; ++i) {
+#pragma unroll
+            for (int j = i + 1; j < 4; ++j) {
+                if (cand_better(fin[j], fin[i])) {
+                    CandPair tmp = fin[i]; fin[i] = fin[j]; fin[j] = tmp;
+                }
+            }
+        }
+        int fhead = 0;
         CandPair *dst = stage1_out + (size_t(row) * gridDim.x + chunk) * 16;
         for (int k = 0; k < 16; ++k) {
-            CandPair cur = fin[0];
-            int bj = 0;
-#pragma unroll
-            for (int j = 1; j < 4; ++j)
-                if (cand_better(fin[j], cur)) { cur = fin[j]; bj = j; }
+            CandPair cur = (fhead < 4) ? fin[fhead] : CandPair{-1e38f, -1};
             CandPair wmax = cur;
 #pragma unroll
             for (int off = 16; off; off >>= 1) {
@@ -387,7 +583,7 @@ __global__ void top16_stage1(const float *logits, CandPair *stage1_out, int voca
                 if (cand_better(o, wmax)) wmax = o;
             }
             if (lane == 0) dst[k] = wmax;
-            if (fin[bj].id == wmax.id) fin[bj] = {-1e38f, -1};
+            if (cur.id == wmax.id && fhead < 4) ++fhead;
         }
     }
 }
@@ -495,24 +691,28 @@ __global__ void dflash2_selector_score(W w_prev, const float *next_rows,
     int tid = threadIdx.x; // 0..255 (exact selector_rank = 256!)
     int wid = tid >> 5;
     int lane = tid & 31;
-    __shared__ float sh_sum[8];
+    // Preload `cond` ONCE into shared memory (1 __syncthreads total instead of 32!).
+    // 8 warps compute 2 candidates each (k = wid and k = wid + 8) in pure warp-parallel registers!
+    __shared__ float sh_cond[256];
 
     int pred_id = (r == 0) ? (*d_anchor) : cand_ids[(r - 1) * 16 + p];
     float g = gate[size_t(r) * P + tid];
-    float cond = decode_elem_256(w_prev, pred_id, tid) * g;
+    sh_cond[tid] = decode_elem_256(w_prev, pred_id, tid) * g;
+    __syncthreads();
 
     float *dst = scores + (size_t(r) * 16 + p) * 16;
-    for (int k = 0; k < 16; ++k) {
-        float prod = next_rows[(r * 16 + k) * 256 + tid] * cond;
-        float ws = sum(prod);
-        if (!lane) sh_sum[wid] = ws;
-        __syncthreads();
-        if (tid == 0) {
-            float tot = sh_sum[0] + sh_sum[1] + sh_sum[2] + sh_sum[3] +
-                        sh_sum[4] + sh_sum[5] + sh_sum[6] + sh_sum[7];
-            dst[k] = tot + unary[r * 16 + k];
+#pragma unroll
+    for (int pass = 0; pass < 2; ++pass) {
+        const int k = wid + pass * 8;
+        const float *nr = next_rows + (r * 16 + k) * 256;
+        float acc = 0.f;
+#pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            const int d = c * 32 + lane;
+            acc = fmaf(nr[d], sh_cond[d], acc);
         }
-        __syncthreads();
+        float tot = sum(acc);
+        if (!lane) dst[k] = tot + unary[r * 16 + k];
     }
 }
 

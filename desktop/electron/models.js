@@ -239,12 +239,19 @@ SOFTWARE.
     }
     for(const b of families.children)b.setAttribute('aria-pressed',String(b.dataset.family===family));
     const all=catalog.filter(r=>r.family===family);
-    sources.replaceChildren();
-    for(const key of ['',...publishers]){
-      if(key&&key!==source&&!all.some(r=>provider(r)===key))continue;
-      const b=button(names[key]||'All sources',()=>{source=key;commit();});
-      b.setAttribute('aria-pressed',String(key===source));sources.append(b);
-    }
+    // Reuse filter buttons so hover and keyboard focus survive a redraw.
+    const available=['',...publishers.filter(key=>key===source||all.some(r=>provider(r)===key))];
+    const prior=new Map(Array.from(sources.children,b=>[b.dataset.source,b]));
+    for(const [key,b] of prior)if(!available.includes(key))b.remove();
+    available.forEach((key,i)=>{
+      let b=prior.get(key);
+      if(!b){
+        b=button(names[key]||'All sources',()=>{source=key;commit();});
+        b.dataset.source=key;
+        sources.insertBefore(b,sources.children[i]||null);
+      }
+      b.setAttribute('aria-pressed',String(key===source));
+    });
     const filtered=all.filter(r=>!source||source===provider(r));
     renderQuants(filtered);
     const results=filtered.filter(r=>!bits||+bits===r.bits).sort((a,b)=>a.bytes-b.bytes);

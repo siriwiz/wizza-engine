@@ -128,7 +128,7 @@ document.addEventListener('DOMContentLoaded',()=>{
     for(const id of ['pref-mcp','pref-import','pref-refresh'])$(id).disabled=window.WizzaTools.busy()||ui.streaming();
     window.WizzaTools.settings($('pref-list'),$('pref-count'),ui.local()&&!ui.streaming()&&$('pref-agent').checked);
   }
-  $('pref-agent').onchange=()=>{$('wz-agent').click();tools();};
+  $('pref-agent').onchange=()=>{$($('pref-agent').checked?'wz-agent':'wz-chat').click();tools();};
 
   window.addEventListener('wizza-tools-changed',()=>{if(page.classList.contains('active')&&section==='tools')tools();});
   function show(id){
