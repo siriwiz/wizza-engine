@@ -93,7 +93,7 @@ test('Workspace mode applies to reviewed operations and automatic writes',async 
 });
 test('Long output can be read back only inside the active run',async()=>{
   const source=await fs.readFile(path.join(__dirname,'harness.js'),'utf8');
-  const window={WizzaTools:{select:t=>t,label:id=>id},wizzaHost:{project:async()=>({text:'a'.repeat(15500)+'marker'})}};
+  const window={WizzaTools:{select:t=>t,label:id=>id},wizzaHost:{project:async()=>({text:'a'.repeat(65000)+'marker'})}};
   require('node:vm').runInNewContext(source,{window,performance});
   async function run(){
     const msg={},payload={messages:[{role:'user',content:'Read output'}]};
@@ -107,8 +107,8 @@ test('Long output can be read back only inside the active run',async()=>{
   }
   const send=await run();
   const first=await send('git_diff',{});
-  assert.equal(first.nextOffset,10000);
-  const page=await send('read_tool_output',{key:first.key,offset:10000});
+  assert.equal(first.nextOffset,50000);
+  const page=await send('read_tool_output',{key:first.key,offset:50000});
   assert.ok(page.text.includes('marker'));
   assert.equal((await (await run())('read_tool_output',{key:first.key,offset:0})).ok,false);
 });

@@ -174,8 +174,8 @@ async function operate(root,tool,args) {
         return {path:f.path,error:error.message,text:'',totalLines:0,truncated:false};
       }
       const start=Math.max(0,Math.trunc(f.start||1)-1), lines=source.split(/\r?\n/);
-      const part=lines.slice(start,start+Math.min(800,Math.max(1,Math.trunc(f.count||400)))).join('\n');
-      const text=part.slice(0,Math.floor(24000/batch.length));
+      const part=lines.slice(start,start+Math.min(3000,Math.max(1,Math.trunc(f.count||2000)))).join('\n');
+      const text=part.slice(0,Math.floor(96000/batch.length));
       return {path:f.path,start:start+1,text,totalLines:lines.length,truncated:text.length<part.length||start+text.split('\n').length<lines.length};
     }));
     return skipped.length?{files,skipped,note:'Only 12 files per call. Read the skipped ones next.'}:{files};

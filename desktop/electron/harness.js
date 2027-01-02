@@ -63,6 +63,7 @@
   // Never interpret examples or quoted prose, or promote a write/command/MCP from text.
   const recoverable=new Set(['update_plan','list_files','glob_files','read_file','read_files','read_artifact','read_tool_output',
     'search_files','find_symbol','code_outline','check_diagnostics','git_diff','git_status','git_history']);
+  const MAX_ROUNDS=150, MAX_CALLS=25, MAX_NUDGES=2;
   function cleanMarkup(text=''){
     return text.replace(/<tool_call\b[^>]*>[\s\S]*?(?:<\/tool_call>|$)/gi,'')
       .replace(/<\/?tool_call>/gi,'').replace(/<too(?:l(?:_(?:c(?:a(?:l(?:l)?)?)?)?)?)?$/i,'');
@@ -83,7 +84,7 @@
     try{
       while(rest){
         const block=/^<tool_call>\s*([\s\S]*?)\s*<\/tool_call>/.exec(rest);
-        if(!block||calls.length>=8)return [];
+        if(!block||calls.length>=MAX_CALLS)return [];
         rest=rest.slice(block[0].length).trimStart();
         const body=block[1],xml=/^<function=([\w.-]+)>([\s\S]*)<\/function>$/.exec(body);
         const data=xml?{name:xml[1],arguments:{}}:JSON.parse(body);
@@ -143,7 +144,6 @@
     const content=name==='apply_patch'?partialString(body,'after'):field(name==='edit_artifact'?'replace':'content');
     if(content)return {name:file||'Code',content};
   }
-  const MAX_ROUNDS=12, MAX_NUDGES=2;
   function start(session,msg,local,enabled,notify,limit,signal,review) {
     const totals = {rounds:0,input:0,output:0,cached:0,cacheInput:0};
     const run = msg.run = {events:[],files:[],totals,status:'running',local};
@@ -237,7 +237,7 @@
           const value=outputs.get(args.key);
           if(!value)throw Error('Output unavailable in this run.');
           const offset=Math.max(0,Math.trunc(Number(args.offset)||0));
-          return {text:value.slice(offset,offset+10000),length:value.length,offset};
+          return {text:value.slice(offset,offset+50000),length:value.length,offset};
         }
         if(name==='run_command'||name==='run_node_check') {
           event.detail=String(args.command||args.path||'').slice(0,160);
@@ -412,7 +412,7 @@
         if (!enabled || !Array.isArray(parts)) return;
         for (const [i,part] of parts.entries()) {
           const k = part.index ?? i;
-          if (!Number.isInteger(k) || k<0 || k>=8) fail('Too many tool calls in one round.');
+          if (!Number.isInteger(k) || k<0 || k>=MAX_CALLS) fail('Too many tool calls in one round.');
           const call = pending.get(k) || {type:'function',id:'',function:{name:'',arguments:''}};
           if (part.id) call.id = part.id;
           const fn = part.function;
@@ -578,10 +578,10 @@
           // The retry budget counts consecutive failures, so real progress resets it.
           if(result.ok && name!=='update_plan' && !event.detail?.includes('Previous result')){recovery=0;refocused=false;nudges=0;}
           let output=JSON.stringify(result);
-          if(output.length>14000 && permitted.has('read_tool_output') && outputs.size<24 && name!=='read_tool_output'){
+          if(output.length>60000 && permitted.has('read_tool_output') && outputs.size<24 && name!=='read_tool_output'){
             const key='output_'+(outputs.size+1);
             outputs.set(key,output);
-            output=JSON.stringify({ok:result.ok,key,length:output.length,text:output.slice(0,10000),nextOffset:10000,more:'Use read_tool_output for additional text.'});
+            output=JSON.stringify({ok:result.ok,key,length:output.length,text:output.slice(0,50000),nextOffset:50000,more:'Use read_tool_output for additional text.'});
           }
           payload.messages.push({role:'tool',tool_call_id:call.id,name,content:output});
         }

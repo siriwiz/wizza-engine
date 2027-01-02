@@ -48,3 +48,10 @@ test('an announcement with open to-dos is resumed',async()=>{
   const {msg}=await drive([plan,read(),{say:'I will now write it.'},{say:'Blocked.'},{say:'Blocked.'}]);
   assert.ok(msg.run.events.some(e=>e.label==='Resuming announced work'));
 });
+
+test('a long task runs past twelve tool rounds',async()=>{
+  const script=Array.from({length:60},read).concat({say:'Done.'});
+  const {msg,rounds}=await drive(script);
+  assert.strictEqual(rounds,61);
+  assert.strictEqual(msg.run.stopReason,undefined);
+});
