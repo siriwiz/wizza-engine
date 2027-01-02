@@ -70,6 +70,7 @@ window.wizzaUI={
     const scroll=$('chatScroll'),top=scroll.scrollTop;
     if(text===null){
       if(msg.attachments?.length)attachments.clear({messages:[msg]});
+      window.WizzaForgetTraces?.([msg.id]);
       sess.messages.splice(index,1);
     }else{
       if(!text||msg.content===text)return;

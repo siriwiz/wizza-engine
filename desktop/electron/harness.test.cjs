@@ -55,3 +55,17 @@ test('a long task runs past twelve tool rounds',async()=>{
   assert.strictEqual(rounds,61);
   assert.strictEqual(msg.run.stopReason,undefined);
 });
+
+test('tool results are kept for the next message and can be forgotten',async()=>{
+  const {window}=await drive([read(),{say:'Done.'}],{text:'SECRET'});
+  assert.ok(JSON.stringify(window.WizzaTrace.get('a1')).includes('SECRET'));
+  window.WizzaForgetTraces(['a1']);
+  assert.strictEqual(window.WizzaTrace.get('a1'),undefined);
+});
+
+test('old tool results are trimmed when the context fills up',async()=>{
+  const {payload}=await drive(Array.from({length:20},read).concat({say:'Done.'}),{text:'x'.repeat(4000),limit:20000});
+  const results=payload.messages.filter(m=>m.role==='tool');
+  assert.ok(results.some(m=>m.content.includes('"trimmed":true')));
+  assert.ok(results.slice(-6).every(m=>!m.content.includes('"trimmed":true')));
+});

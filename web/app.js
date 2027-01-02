@@ -245,6 +245,7 @@
     if (!approved || state.isStreaming || !state.sessions.includes(target)) return;
     textDrafts.delete(id);
     attachments.clear(target);
+    window.WizzaForgetTraces?.(target.messages.map(m => m.id));
     state.sessions = state.sessions.filter((s) => s.id !== id);
     if (!state.sessions.length) {
       createNewSession(false);
@@ -897,8 +898,30 @@
       attachments.sent(card, msg.attachments);
       list.appendChild(card);
     });
+    syncContinueButton();
 
     scrollToBottom(true);
+  }
+
+  // "Continue" under a last reply that is clearly unfinished.
+  function syncContinueButton() {
+    document.querySelectorAll(".act-continue-msg").forEach(b => b.remove());
+    const msg = getActiveSession()?.messages.at(-1);
+    if (state.isStreaming || msg?.role !== "assistant") return;
+    const run = msg.run;
+    const status = run?.status || msg.metrics?.status;
+    const unfinished = ["incomplete", "limit", "error", "stopped", "running"].includes(status)
+      || Boolean(run?.stopReason)
+      || Boolean(run?.steps?.some(s => s.status !== "completed"))
+      || !String(msg.content || "").trim();
+    const actions = document.querySelector(`.msg-card[data-msg-id="${msg.id}"] .msg-actions`);
+    if (!unfinished || !actions) return;
+    const button = document.createElement("button");
+    button.className = "btn-ghost-xs act-continue-msg";
+    button.textContent = "Continue";
+    button.title = "Resume where the reply stopped";
+    button.style.cssText = "width:auto;padding:0 10px;border:1px solid currentColor;margin-right:6px";
+    actions.prepend(button);
   }
 
   function scrollToBottom(force = false) {
@@ -990,6 +1013,9 @@
     for (const m of sess.messages) {
       if (m.id === asstMsg.id) break;
       if (m.role === "user" || m.role === "assistant") {
+        // Replay earlier tool results: local engine and same folder only.
+        const trace = localNative && window.WizzaTrace?.get(m.id);
+        if (trace && (trace.project || null) === (sess.project?.id || null)) apiMessages.push(...trace.messages.map(wire => ({ wire })));
         if (m.run?.status==="error" && m.role==="assistant") continue;
         apiMessages.push(m);
       }
@@ -1127,7 +1153,7 @@
       const withFiles = apiMessages.some(m => m.attachments?.length);
       if (withFiles && !localNative) throw Error("Files stay local. Switch back to Wizza.");
       if (withFiles && streamInd) streamInd.textContent = apiMessages.some(m=>m.attachments?.some(f=>f.image)) ? "Reading image…" : "Reading files…";
-      payload.messages = await Promise.all(apiMessages.map(async m => ({
+      payload.messages = await Promise.all(apiMessages.map(async m => m.wire || ({
         role:m.role, content:await attachments.content(m)
       })));
       run?.prepare(payload);
@@ -1308,6 +1334,7 @@
       sess.updatedAt = Date.now();
       run?.finish(outcome);
       saveState();
+      syncContinueButton();
       if (localNative) void pollTelemetry();
     }
   }
@@ -2169,6 +2196,7 @@
       if (approved && !state.isStreaming && sess === getActiveSession()) {
         textDrafts.delete(sess.id);
         attachments.clear(sess);
+        window.WizzaForgetTraces?.(sess.messages.map(m => m.id));
         sess.messages = [];
         sess.title = "New chat";
         saveState();
@@ -2205,6 +2233,9 @@
       const regenBtn = e.target.closest(".act-regen-msg");
       if (regenBtn) {
         regenerateLast();
+      }
+      if (e.target.closest(".act-continue-msg")) {
+        sendPrompt("Continue where you stopped, without redoing what is already done.");
       }
     });
 

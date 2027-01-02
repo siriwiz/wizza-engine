@@ -144,7 +144,32 @@
     const content=name==='apply_patch'?partialString(body,'after'):field(name==='edit_artifact'?'replace':'content');
     if(content)return {name:file||'Code',content};
   }
+  // Tool results are kept so later messages can use them, also after a restart.
+  const traces=window.WizzaTrace=new Map();
+  let outputSeq=0;
+  const traceDb=typeof indexedDB==='undefined'?null:new Promise((ok,no)=>{
+    const r=indexedDB.open('wizza-traces',1);
+    r.onupgradeneeded=()=>r.result.createObjectStore('traces');
+    r.onsuccess=()=>ok(r.result); r.onerror=()=>no(r.error);
+  });
+  const traceStore=(d,mode)=>d.transaction('traces',mode).objectStore('traces');
+  traceDb?.then(d=>{
+    const found=[], q=traceStore(d,'readonly').openCursor();
+    q.onsuccess=()=>{
+      const c=q.result;
+      if(c){found.push([c.key,c.value]);c.continue();return;}
+      found.sort((a,b)=>(b[1].at||0)-(a[1].at||0));
+      for(const [k,v] of found.slice(0,200))if(!traces.has(k))traces.set(k,v);
+      if(found.length>200){const s=traceStore(d,'readwrite');for(const [k] of found.slice(200))s.delete(k);}
+    };
+  }).catch(e=>console.warn('Wizza traces:',e));
+  const saveTrace=(id,value)=>traceDb?.then(d=>{
+    const s=traceStore(d,'readwrite');
+    if(value)s.put({...value,at:Date.now()},id);else s.delete(id);
+  }).catch(e=>console.warn('Wizza traces:',e));
+  window.WizzaForgetTraces=ids=>{for(const id of ids){traces.delete(id);saveTrace(id);}};
   function start(session,msg,local,enabled,notify,limit,signal,review) {
+    window.WizzaForgetTraces([msg.id]);
     const totals = {rounds:0,input:0,output:0,cached:0,cacheInput:0};
     const run = msg.run = {events:[],files:[],totals,status:'running',local};
     const project=enabled && session.project?.id;
@@ -333,6 +358,21 @@
       if(!offered.length)return parsed;
       return {think:cleanMarkup(parsed.think).trim(),answer:cleanMarkup(parsed.answer)};
     }
+    // Past about 70% of the context, drop the oldest tool results. The last six stay.
+    function trim(messages){
+      const budget=(limit?.()||262144)*2.1;
+      const size=m=>JSON.stringify(m.content||'').length+(m.tool_calls?JSON.stringify(m.tool_calls).length:0);
+      let total=messages.reduce((n,m)=>n+size(m),0), dropped=0;
+      if(total<=budget)return;
+      for(const m of messages.filter(m=>m.role==='tool').slice(0,-6)){
+        if(total<=budget*0.8)break;
+        if(m.content.length<600)continue;
+        total-=m.content.length;
+        m.content=JSON.stringify({trimmed:true,note:'Old result removed to save context. Run the tool again if needed.'});
+        total+=m.content.length;dropped++;
+      }
+      if(dropped)log('Context trimmed',dropped+' old tool results removed.','recovery');
+    }
     function finalRequest(payload,history,why){
       run.stopReason=why;
       log('Stopped early',why,'recovery');
@@ -384,6 +424,7 @@
         if (!offered.length) return;
         originalMessages=payload.messages.map(m=>({...m}));
         payload.tools=offered;
+        trim(payload.messages);
         let intro=instruction;
         if(project){
           intro+=' A local project folder is connected. Use relative paths only. Read relevant files before editing. Keep HTML self-contained. Never claim an unapproved change was saved.';
@@ -533,6 +574,7 @@
         for (const [i,c] of calls.entries()) c.id ||= 'call_'+totals.rounds+'_'+i;
         const content=parsed.answer.trim();
         if (content) log('Progress',content.slice(0,600));
+        const from=payload.messages.length;
         payload.messages.push({role:'assistant',content,tool_calls:calls});
         for (const call of calls) {
           const {name,arguments:raw} = call.function;
@@ -579,12 +621,16 @@
           if(result.ok && name!=='update_plan' && !event.detail?.includes('Previous result')){recovery=0;refocused=false;nudges=0;}
           let output=JSON.stringify(result);
           if(output.length>60000 && permitted.has('read_tool_output') && outputs.size<24 && name!=='read_tool_output'){
-            const key='output_'+(outputs.size+1);
+            const key='output_'+Date.now().toString(36)+'_'+(++outputSeq);
             outputs.set(key,output);
             output=JSON.stringify({ok:result.ok,key,length:output.length,text:output.slice(0,50000),nextOffset:50000,more:'Use read_tool_output for additional text.'});
           }
           payload.messages.push({role:'tool',tool_call_id:call.id,name,content:output});
         }
+        const trace={project,messages:[...(traces.get(msg.id)?.messages||[]),...payload.messages.slice(from)]};
+        traces.set(msg.id,trace);
+        trim(payload.messages);
+        saveTrace(msg.id,trace);
         log('Waiting for model','Round '+(totals.rounds+1));
         return true;
       },
