@@ -2,7 +2,7 @@
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const path=require('node:path'), fs=require('node:fs/promises'), os=require('node:os');
-const {operate,commit}=require('./project.cjs');
+const {operate,commit,register,createJobManager}=require('./project.cjs');
 
 test('Project operations are scoped and changes require a reviewed version',async t=>{
   const tmp=await fs.mkdtemp(path.join(os.tmpdir(),'wizza-workspace-'));
@@ -66,5 +66,103 @@ test('PowerShell requires explicit approval for each command',async t=>{
   assert.match((await project({},'run_command',id,args)).error,/declined/);
   approved=true;
   assert.equal((await project({},'run_command',id,args)).text.trim(),'ok-wizza');
+});
+
+test('delete_file, move_file and apply_patch_set support atomic updates and checkpoints/rewind',async t=>{
+  const root=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),'wizza-wavea-')));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  await fs.writeFile(path.join(root,'a.txt'),'line1\noldA\nline3');
+  await fs.writeFile(path.join(root,'b.txt'),'line1\noldB\nline3');
+  // Atomic rollback check on apply_patch_set
+  const batchProp=(await operate(root,'apply_patch_set',{files:[
+    {path:'a.txt',edits:[{before:'oldA',after:'newA'}]},
+    {path:'b.txt',edits:[{before:'oldB',after:'newB'}]}
+  ]})).proposal;
+  assert.equal(batchProp.kind,'patch_set');
+  await fs.writeFile(path.join(root,'b.txt'),'external-change');
+  await assert.rejects(commit(root,batchProp),/changed during review/);
+  assert.equal(await fs.readFile(path.join(root,'a.txt'),'utf8'),'line1\noldA\nline3');
+  await fs.writeFile(path.join(root,'b.txt'),'line1\noldB\nline3');
+
+  let invoke,mode='auto';
+  register({win:new (require('node:events').EventEmitter)(),qaFolder:root,app:{getPath:()=>root},trusted:()=>true,
+    dialog:{mode:async()=>mode,showMessageBox:async()=>({response:1})},
+    ipcMain:{handle:(_,fn)=>invoke=fn}});
+  const {project:{id}}=await invoke({},'choose');
+  const call=(action,args)=>invoke({},action,id,args);
+
+  const patchRes=await call('apply_patch_set',{files:[
+    {path:'a.txt',edits:[{before:'oldA',after:'newA'}]},
+    {path:'b.txt',edits:[{before:'oldB',after:'newB'}]}
+  ]});
+  assert.equal(patchRes.automatic,true);
+  assert.equal(patchRes.checkpoints.length,2);
+  assert.equal(await fs.readFile(path.join(root,'a.txt'),'utf8'),'line1\nnewA\nline3');
+
+  // External edit triggers conflict detection unless force:true
+  await fs.writeFile(path.join(root,'a.txt'),'externally-edited');
+  const conflict=await call('rewind_turn',{checkpointIds:patchRes.checkpoints.map(c=>c.id)});
+  assert.equal(conflict.conflict,true);
+  assert.deepEqual(conflict.paths,['a.txt']);
+  assert.equal(await fs.readFile(path.join(root,'b.txt'),'utf8'),'line1\nnewB\nline3');
+  const forced=await call('rewind_turn',{checkpointIds:patchRes.checkpoints.map(c=>c.id),force:true});
+  assert.equal(forced.rewound,true);
+  assert.equal(await fs.readFile(path.join(root,'a.txt'),'utf8'),'line1\noldA\nline3');
+  assert.equal(await fs.readFile(path.join(root,'b.txt'),'utf8'),'line1\noldB\nline3');
+
+  // move_file & revert
+  const moveRes=await call('move_file',{from:'a.txt',to:'moved.txt'});
+  assert.equal(moveRes.automatic,true);
+  assert.equal(await fs.readFile(path.join(root,'moved.txt'),'utf8'),'line1\noldA\nline3');
+  await assert.rejects(fs.stat(path.join(root,'a.txt')));
+  const revMove=await call('revert_checkpoint',{checkpointId:moveRes.checkpoints[0].id});
+  assert.equal(revMove.reverted,true);
+  assert.equal(await fs.readFile(path.join(root,'a.txt'),'utf8'),'line1\noldA\nline3');
+  await assert.rejects(fs.stat(path.join(root,'moved.txt')));
+
+  // delete_file always prompts outside full-access, and revert restores file
+  const delProp=await call('delete_file',{path:'b.txt'});
+  assert.equal(delProp.proposal.kind,'delete');
+  const delDone=await call('approve',{token:delProp.proposal.token});
+  assert.equal(delDone.deleted,'b.txt');
+  await assert.rejects(fs.stat(path.join(root,'b.txt')));
+  const revDel=await call('revert_checkpoint',{checkpointId:delDone.checkpoints[0].id});
+  assert.equal(revDel.reverted,true);
+  assert.equal(await fs.readFile(path.join(root,'b.txt'),'utf8'),'line1\noldB\nline3');
+});
+
+test('Background job manager tracks logs, URLs, concurrency cap and cleanup',async()=>{
+  const {EventEmitter}=require('node:events');
+  const killed=[];
+  const makeProc=(pid)=>{
+    const p=new EventEmitter();
+    p.pid=pid;
+    p.stdout=new EventEmitter();
+    p.stderr=new EventEmitter();
+    return p;
+  };
+  let nextPid=100;
+  const procs=[];
+  const mgr=createJobManager({
+    spawn:()=>{const p=makeProc(++nextPid);procs.push(p);return p;},
+    kill:pid=>{killed.push(pid);const p=procs.find(x=>x.pid===pid);p?.emit('exit',1);}
+  });
+  const j1=await mgr.start('p1','C:\\proj',{command:'npm run dev',label:'Dev'});
+  assert.equal(j1.status,'running');
+  procs[0].stdout.emit('data',Buffer.from('ready at http://127.0.0.1:5173/app\n'));
+  procs[0].stdout.emit('data',Buffer.from('x'.repeat(40000)));
+  const st=mgr.status('p1',j1.jobId,5000);
+  assert.deepEqual(st.detectedUrls,['http://127.0.0.1:5173/app']);
+  assert.equal(st.output.length,5000);
+  assert.throws(()=>mgr.status('other',j1.jobId),/not found/);
+  await mgr.start('p1','C:\\proj',{command:'s2'});
+  await mgr.start('p1','C:\\proj',{command:'s3'});
+  await mgr.start('p1','C:\\proj',{command:'s4'});
+  await assert.rejects(mgr.start('p1','C:\\proj',{command:'s5'}),/Maximum 4/);
+  assert.equal(mgr.list('p1').jobs.length,4);
+  const stopped=await mgr.stop('p1',j1.jobId);
+  assert.equal(stopped.status,'stopped');
+  mgr.killAll();
+  assert.equal(killed.length,4);
 });
 

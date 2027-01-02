@@ -2,12 +2,15 @@
   'use strict';
   const $=id=>document.getElementById(id);
   const builtins={
-    search_web:'Web search',
+    search_web:'Web search',read_web_page:'Read web page',
     update_plan:'Update plan',publish_artifact:'Publish preview',read_artifact:'Read preview',edit_artifact:'Edit preview',
     list_files:'List files',glob_files:'Match files',search_files:'Search text',read_file:'Read file',read_files:'Batch read',
     code_outline:'Code outline',find_symbol:'Find symbol',create_file:'Create file',apply_patch:'Apply patch',
-    git_history:'Git history',make_directory:'Create folder',check_diagnostics:'Check syntax',run_node_check:'Run Node check',read_tool_output:'Read long output',
-    git_status:'Git status',git_diff:'Git diff',run_command:'Run PowerShell'
+    apply_patch_set:'Apply patch set',move_file:'Move file',delete_file:'Delete file',
+    git_history:'Git history',make_directory:'Create folder',check_diagnostics:'Check syntax',inspect_preview:'Inspect preview',
+    run_node_check:'Run Node check',read_tool_output:'Read long output',
+    git_status:'Git status',git_diff:'Git diff',run_command:'Run PowerShell',
+    start_project_job:'Start background job',list_project_jobs:'List background jobs',job_status:'Job status',stop_project_job:'Stop background job'
   };
   let disabled=new Set(),servers=[],ui,el,previous,error='',busy=false;
   try {
@@ -38,7 +41,7 @@
     const state=[linked,local,agent,ui.streaming(),busy].join('/');
     if(previous===state)return;
     previous=state;
-    $('wz-manage').disabled=ui.streaming()||busy;
+    $('wz-manage').disabled=busy;
     window.dispatchEvent(new Event('wizza-tools-changed'));
   }
   function update(){
@@ -89,24 +92,29 @@
   }
   function settings(list,count,enabled){
     const groups=[
-      ['Public web','globe',['search_web']],
+      ['Public web','globe',['search_web','read_web_page']],
       ['Plan & preview','chat',['update_plan','publish_artifact','read_artifact','edit_artifact','read_tool_output']],
       ['Explore files','search',['list_files','glob_files','search_files','read_file','read_files']],
-      ['Workspace changes','edit',['make_directory','create_file','apply_patch']],
-      ['Code intelligence','folder',['code_outline','find_symbol','check_diagnostics']],
+      ['Workspace changes','edit',['make_directory','create_file','apply_patch','apply_patch_set','move_file','delete_file']],
+      ['Code intelligence','folder',['code_outline','find_symbol','check_diagnostics','inspect_preview']],
       ['Git','git',['git_status','git_diff','git_history']],
-      ['Terminal','terminal',['run_command','run_node_check']]
+      ['Terminal','terminal',['run_command','run_node_check','start_project_job','list_project_jobs','job_status','stop_project_job']]
     ];
     const extra=external();
     if(extra.length)groups.push(['MCP tools','plug',extra.map(t=>t.spec.function.name)]);
     const info={
       search_web:'Send a query to DuckDuckGo or Bing and get links and snippets. No folder required.',
+      read_web_page:'Fetch and read clean text from one public HTTP(S) page.',
       update_plan:'Track steps and progress',publish_artifact:'Open a file in Preview',read_artifact:'Read a chat preview',edit_artifact:'Update a chat preview',
       list_files:'Browse project folders',glob_files:'Match files by path pattern',search_files:'Find text in project files',read_file:'Read a text file',read_files:'Read a set of files',read_tool_output:'Page through longer results',
       make_directory:'Add a project folder',create_file:'Write a new file',apply_patch:'Replace matching text',
+      apply_patch_set:'Review and update multiple files atomically',move_file:'Rename or move a project file',delete_file:'Delete a project file after approval',
       code_outline:'List declarations and lines',find_symbol:'Locate definitions by name',check_diagnostics:'Check HTML, inline JS, JS and JSON',
+      inspect_preview:'Verify rendered HTML, DOM, console and layout in headless Chromium',
       git_status:'List local changes',git_diff:'Review unstaged changes',git_history:'Show recent commits',
-      run_command:'Run PowerShell commands',run_node_check:'Run a JavaScript check file'
+      run_command:'Run PowerShell commands',run_node_check:'Run a JavaScript check file',
+      start_project_job:'Start a background dev server or watcher',list_project_jobs:'List running project jobs',
+      job_status:'Read status and logs of a background job',stop_project_job:'Stop a running project job'
     };
     const rows=groups.map(([title,shape,ids])=>{
       const group=el('div','','tool-group');

@@ -68,6 +68,19 @@ body:has(#ws-order:popover-open) #sidebar #ws-sort { background:var(--hover); co
   margin:1px 0 0 24px; padding:5px 9px; color:var(--sub); font:450 11.5px/18px var(--sans)
 }
 #sessionList .ws-more:hover { color:var(--ink) }
+#sessionList .session-item.is-streaming .session-title::before,.st-tab.is-streaming .st-mark::after {
+  content:"";display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--accent);margin-right:7px;vertical-align:middle
+}
+.st-tab.is-streaming .st-mark { position:relative }
+.st-tab.is-streaming .st-mark::after {
+  position:absolute;top:-2px;right:-2px;margin:0;box-shadow:0 0 0 1.5px var(--shell)
+}
+@media (prefers-reduced-motion:no-preference) {
+  #sessionList .session-item.is-streaming .session-title::before,.st-tab.is-streaming .st-mark::after {
+    animation:wz-pulse-dot 1.2s ease-in-out infinite
+  }
+  @keyframes wz-pulse-dot { 0%,100%{opacity:1} 50%{opacity:.3} }
+}
 @media (max-height:720px) {
   #workspace #sidebar .brand { height:47px }
   #workspace #sidebar .nav-tab { min-height:29px; padding-block:4px }

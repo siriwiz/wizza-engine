@@ -32,6 +32,9 @@ window.wizzaUI={
       if(source.temp!==0)$('samplingInfo').textContent=source.label+' · Custom';
     }
   },
+  streamingSessionId:()=>state.streamingSessionId,
+  scrollChat:(force=false)=>scrollToBottom(force),
+  isChatFollowing:()=>chatAutoFollow,
   local:()=>isLocalWizzaBase(state.settings.baseUrl), poll:pollTelemetry,
   streaming:()=>state.isStreaming, toast:showToast, session:()=>getActiveSession(),
   contextLength:()=>state.telemetry?.max_context,
@@ -57,7 +60,6 @@ window.wizzaUI={
   go(item){
     if(!this.exists(item))return;
     if(item.view==='chat'&&state.activeSessionId!==item.id){
-      if(state.isStreaming){showToast('Finish the current reply before switching chats.');return false;}
       rememberDraft();
       state.activeSessionId=item.id;
       saveState();renderSessionList();renderChatMessages();
@@ -70,9 +72,11 @@ window.wizzaUI={
     const scroll=$('chatScroll'),top=scroll.scrollTop;
     if(text===null){
       if(msg.attachments?.length)attachments.clear({messages:[msg]});
+      window.WizzaForgetTraces?.([msg.id]);
       sess.messages.splice(index,1);
     }else{
       if(!text||msg.content===text)return;
+      if(msg.role==='assistant')window.WizzaForgetTraces?.([msg.id]);
       msg.content=text;msg.edited=true;
     }
     if(!index)sess.title=sess.messages.find(m=>m.role==='user')?.content.slice(0,56)||'New chat';
@@ -86,7 +90,6 @@ renderSessionList=window.wizzaSessionTree({
   sessions:()=>state.sessions, draftTitle, deleteSession, trash:icon('trash'),
   start(project){
     const ui=window.wizzaUI;
-    if(ui.streaming())return showToast('Finish the current reply before starting another chat.');
     if(project&&!ui.local())return showToast('Connect to the local engine to use a workspace folder.');
     rememberDraft();
     const current=getActiveSession();

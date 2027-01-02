@@ -135,16 +135,20 @@ function enableReload(){
 }
 async function open(){
   session.defaultSession.protocol.handle('http',serve);
-  session.defaultSession.setPermissionRequestHandler((_w,p,done)=>done(p==='clipboard-sanitized-write'));
+  session.defaultSession.setPermissionRequestHandler((_w,p,done)=>done(p==='clipboard-sanitized-write'||p==='pointerLock'||p==='fullscreen'));
+  let activePreviewOrigin='';
   win=new BrowserWindow({width:1360,height:900,minWidth:800,minHeight:570,show:false,title,
     icon:path.join(desk,'Wizza.ico'),backgroundColor:'#101010',titleBarStyle:'hidden',titleBarOverlay:overlay('#101010'),
     webPreferences:{preload:path.join(__dirname,'preload.cjs'),sandbox:true,nodeIntegration:false,contextIsolation:true,devTools:dev}});
   win.setMenu(null);
   win.on('page-title-updated',e=>e.preventDefault());
   win.webContents.on('will-navigate',(e,url)=>{if(url!==base)e.preventDefault();});
-  // The artifact frame may run inline scripts, but cannot navigate to a remote or local page.
+  // The artifact frame may run scripts in srcdoc or the active ephemeral preview server origin.
   win.webContents.on('will-frame-navigate',event=>{
-    if(!event.isMainFrame && !['about:srcdoc','about:blank'].includes(event.url))event.preventDefault();
+    if(event.isMainFrame)return;
+    if(['about:srcdoc','about:blank'].includes(event.url))return;
+    if(activePreviewOrigin && event.url.startsWith(activePreviewOrigin+'/'))return;
+    event.preventDefault();
   });
   win.webContents.setWindowOpenHandler(({url})=>{
     if(!qa && /^https?:\/\//i.test(url))shell.openExternal(url);
@@ -158,6 +162,7 @@ async function open(){
   const approvals=require('./approvals.cjs').register({ipcMain,win,trusted,app,dialog});
   require('./web-search.cjs').register({ipcMain,win,trusted,dialog:approvals});
   require('./project.cjs').register({win,app,dialog:approvals,ipcMain,trusted,
+    onPreviewOrigin:origin=>{activePreviewOrigin=origin||'';},
     qaFolder:qa && (sidebarCheck||process.argv.includes('--harness-check')) ? path.join(app.getPath('userData'),'test-project') : null});
   const {adapters,gateway}=require('./lan.cjs');
   const {clipboard,safeStorage}=require('electron');

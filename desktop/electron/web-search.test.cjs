@@ -2,7 +2,7 @@
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const {EventEmitter}=require('node:events');
-const {parseResults,searchWeb,register}=require('./web-search.cjs');
+const {parseResults,searchWeb,readWebPage,extractPageText,isPrivateIp,register}=require('./web-search.cjs');
 const item=link=>'<item><title>News &amp; docs</title><link>'+link+'</link><description>Read this</description></item>';
 const rss='<rss><channel>'+item('https://docs.python.org/3/')+item('https://other.example/')+'</channel></rss>';
 
@@ -66,5 +66,57 @@ test('Cancel only affects the active search and window closure cancels pending n
     assert.match((await call()).error,/already running/);
     if(action==='closed')win.emit('closed');else await call('abort');
     assert.equal((await pending).error,'Search cancelled.');
+  }
+});
+
+test('isPrivateIp blocks loopback, RFC1918, link-local, CG-NAT and IPv6 local ranges',()=>{
+  for(const ip of ['127.0.0.1','10.0.0.5','172.16.0.1','192.168.1.1','169.254.169.254','100.64.0.1','0.0.0.0','::1','fc00::1','fe80::1','::ffff:127.0.0.1'])
+    assert.equal(isPrivateIp(ip),true,ip);
+  for(const ip of ['93.184.216.34','1.1.1.1','2606:2800:220:1:248:1893:25c8:1946'])
+    assert.equal(isPrivateIp(ip),false,ip);
+});
+
+test('extractPageText extracts clean HTML text, JSON and plain text and rejects binary types',()=>{
+  const html='<!doctype html><html><head><title>Doc Title</title><script>alert(1)</script></head><body><nav>Nav</nav><main><h1>Hello</h1><p>World &amp; friends</p></main><footer>Foot</footer></body></html>';
+  const res=extractPageText(html,'text/html; charset=utf-8',1000);
+  assert.equal(res.title,'Doc Title');
+  assert.match(res.text,/Hello/);
+  assert.match(res.text,/World & friends/);
+  assert.doesNotMatch(res.text,/alert|Nav|Foot/);
+  assert.match(extractPageText('{"a":1}','application/json',1000).text,/"a": 1/);
+  assert.equal(extractPageText('plain text','text/plain',1000).text,'plain text');
+  assert.throws(()=>extractPageText('bin','application/octet-stream',1000),/Unsupported content type/);
+});
+
+test('readWebPage validates public DNS, follows safe redirects up to 3 hops and blocks private redirects',async()=>{
+  const pubLookup=async()=>[{address:'93.184.216.34'}];
+  const privLookup=async(host)=>host==='priv.example'?[{address:'127.0.0.1'}]:[{address:'93.184.216.34'}];
+  await assert.rejects(readWebPage('http://127.0.0.1/secret',{},undefined,fetch,pubLookup),/public http/);
+  await assert.rejects(readWebPage('https://priv.example/',{},undefined,fetch,privLookup),/Private or local/);
+  let hops=0;
+  const ok=await readWebPage('https://example.com/start',{maxChars:1000},undefined,async(url,opts)=>{
+    assert.equal(opts.redirect,'manual');
+    hops++;
+    if(hops===1)return new Response('',{status:302,headers:{location:'/final'}});
+    return new Response('<title>Final</title><p>Content here</p>',{status:200,headers:{'content-type':'text/html'}});
+  },pubLookup);
+  assert.equal(ok.url,'https://example.com/final');
+  assert.equal(ok.title,'Final');
+  assert.match(ok.text,/Content here/);
+  await assert.rejects(readWebPage('https://example.com/start',{},undefined,async()=>new Response('',{status:302,headers:{location:'https://priv.example/'}}),privLookup),/Private or local/);
+  await assert.rejects(readWebPage('https://example.com/loop',{},undefined,async()=>new Response('',{status:302,headers:{location:'/loop'}}),pubLookup),/Too many redirects/);
+});
+
+test('read_web_page requires approval outside Full Access',async()=>{
+  for(const mode of ['ask','smart-auto','auto','full-access']){
+    const win=new EventEmitter(),prompts=[];
+    win.webContents=new EventEmitter();
+    let run;
+    register({ipcMain:{handle:(_n,fn)=>run=fn},win,trusted:e=>e===win,
+      dialog:{mode:async()=>mode,showMessageBox:async(_w,opts)=>{prompts.push(opts.detail);return {response:0};}}},
+      searchWeb,async url=>({url,title:'OK',text:'ok'}));
+    const res=await run(win,'read',{key:'r1',url:'https://example.com/page'});
+    if(mode==='full-access'){assert.equal(res.title,'OK');assert.deepEqual(prompts,[]);}
+    else {assert.equal(res.declined,true);assert.deepEqual(prompts,['https://example.com/page']);}
   }
 });

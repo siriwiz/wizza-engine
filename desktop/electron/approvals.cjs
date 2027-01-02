@@ -2,13 +2,20 @@
 const {randomUUID}=require('node:crypto');
 const fs=require('node:fs/promises'),path=require('node:path');
 const modes=['ask','smart-auto','auto','full-access'];
-const fullActions=new Set(['make_directory','create_file','apply_patch','run_command','run_node_check','mcp_connect','mcp_call','search_web']);
+const fullActions=new Set([
+  'make_directory','create_file','apply_patch','apply_patch_set','delete_file','move_file',
+  'run_command','run_node_check','start_project_job','stop_project_job','inspect_preview',
+  'mcp_connect','mcp_call','search_web','read_web_page'
+]);
 function policy(mode,action,args={}){
   if(!modes.includes(mode)||mode==='ask')return false;
   if(mode==='full-access')return fullActions.has(action);
   if(action==='make_directory')return true;
   if(action==='create_file')return mode==='auto'||/\.(?:txt|md|csv|tsv)$/i.test(args.path);
-  if(action==='apply_patch')return mode==='auto';
+  if(action==='apply_patch'||action==='apply_patch_set'||action==='move_file')return mode==='auto';
+  if(action==='delete_file'||action==='read_web_page'||action==='start_project_job')return false;
+  if(action==='inspect_preview')return Boolean(args.path && !args.url && !args.allowCdn);
+  if(action==='stop_project_job')return true;
   // No command prefixes or extra arguments. Everything else needs an explicit decision.
   if(action==='run_command')return /^(?:Get-Date|Get-Location|Get-Host)$/i.test(args.command);
   return false;

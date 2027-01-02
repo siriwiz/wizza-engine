@@ -79,6 +79,9 @@
     sessions: [],
     activeSessionId: null,
     isStreaming: false,
+    streamingSessionId: null,
+    streamingMsgId: null,
+    reattachStream: null,
     abortCtrl: null,
     telemetry: null,
     settings: {
@@ -238,13 +241,18 @@
   async function deleteSession(id, ev) {
     ev?.stopPropagation();
     const target = state.sessions.find(s => s.id === id);
-    if (state.isStreaming || !target) return;
+    if (!target) return;
+    if (state.isStreaming && state.streamingSessionId === id) {
+      showToast("Stop generation before deleting this chat");
+      return;
+    }
     const approved = window.wizzaConfirm
       ? await window.wizzaConfirm("deleteChat", target.messages.length ? target.title : draftTitle(target) || target.title)
       : confirm("Delete this conversation?");
-    if (!approved || state.isStreaming || !state.sessions.includes(target)) return;
+    if (!approved || (state.isStreaming && state.streamingSessionId === id) || !state.sessions.includes(target)) return;
     textDrafts.delete(id);
     attachments.clear(target);
+    window.WizzaForgetTraces?.(target.messages.map(m => m.id));
     state.sessions = state.sessions.filter((s) => s.id !== id);
     if (!state.sessions.length) {
       createNewSession(false);
@@ -785,7 +793,6 @@
       item.appendChild(titleSpan);
       item.appendChild(delBtn);
       item.addEventListener("click", () => {
-        if (state.isStreaming) return;
         state.activeSessionId = sess.id;
         saveState();
         renderSessionList();
@@ -898,16 +905,46 @@
       list.appendChild(card);
     });
 
-    scrollToBottom(true);
+    syncContinueButton();
+    if (state.isStreaming && state.activeSessionId === state.streamingSessionId) {
+      state.reattachStream?.();
+    }
+    scrollToBottom(!state.isStreaming || chatAutoFollow);
   }
 
+  function syncContinueButton() {
+    document.querySelectorAll(".act-continue-msg").forEach(b => b.remove());
+    const sess = getActiveSession();
+    const msg = sess?.messages.at(-1);
+    if (!msg || msg.role !== "assistant") return;
+    if (state.isStreaming && state.streamingSessionId === sess.id) return;
+    const run = msg.run;
+    const status = run?.status || msg.metrics?.status;
+    const unfinished = ["incomplete", "limit", "error", "stopped", "running"].includes(status)
+      || Boolean(run?.stopReason)
+      || Boolean(run?.steps?.some(s => s.status !== "completed"))
+      || !String(msg.content || "").trim();
+    const actions = document.querySelector(`.msg-card[data-msg-id="${msg.id}"] .msg-actions`);
+    if (!unfinished || !actions) return;
+    const button = document.createElement("button");
+    button.className = "btn-ghost-xs act-continue-msg";
+    button.textContent = "Continue";
+    button.title = "Resume where the reply stopped";
+    button.style.cssText = "width:auto;padding:0 10px;border:1px solid currentColor;margin-right:6px";
+    actions.prepend(button);
+  }
+
+  let chatAutoFollow = true, chatPointerDown = false, expectedScrollTop = null, lastChatScrollTop = 0;
   function scrollToBottom(force = false) {
     const sc = $("chatScroll");
     if (!sc) return;
-    const nearBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 160;
-    if (force || nearBottom) {
-      sc.scrollTop = sc.scrollHeight;
-    }
+    if (force) chatAutoFollow = true;
+    if (!force && (!chatAutoFollow || chatPointerDown)) return;
+    sc.scrollTop = sc.scrollHeight;
+    expectedScrollTop = sc.scrollTop;
+    lastChatScrollTop = sc.scrollTop;
+    const jump = $("jumpLatest");
+    if (jump) jump.hidden = true;
   }
 
   // ---------------- Streaming OpenAI /v1 Inference ----------------
@@ -951,6 +988,7 @@
     state.sessions = [sess, ...state.sessions.filter(s => s !== sess)];
     sess.messages.push(userMsg, asstMsg);
     sess.updatedAt = Date.now();
+    chatAutoFollow = true;
     saveState();
     renderSessionList();
     renderChatMessages(true);
@@ -969,9 +1007,11 @@
     last.content = "";
     last.think = "";
     last.metrics = null;
+    window.WizzaForgetTraces?.([last.id]);
     delete last.run;
     last.model = state.settings.model;
     last.ts = Date.now();
+    chatAutoFollow = true;
     renderChatMessages();
     await streamAssistantCompletion(sess, last);
   }
@@ -987,10 +1027,19 @@
     if (sysPrompt) {
       apiMessages.push({ role: "system", content: sysPrompt });
     }
+    if (localNative && window.WizzaTraceReady) {
+      await Promise.race([window.WizzaTraceReady, new Promise(r => setTimeout(r, 300))]);
+    }
     for (const m of sess.messages) {
       if (m.id === asstMsg.id) break;
       if (m.role === "user" || m.role === "assistant") {
         if (m.run?.status==="error" && m.role==="assistant") continue;
+        if (localNative && m.role==="assistant") {
+          const trace = window.WizzaTrace?.get(m.id);
+          if (trace && (trace.project || null) === (sess.project?.id || null)) {
+            apiMessages.push(...trace.messages.map(wire => ({ wire: { ...wire } })));
+          }
+        }
         apiMessages.push(m);
       }
     }
@@ -1005,7 +1054,10 @@
     // Engage streaming UI overdrive
     $("liveSpeedReadout").textContent = "";
     state.isStreaming = true;
+    state.streamingSessionId = sess.id;
+    state.streamingMsgId = asstMsg.id;
     state.abortCtrl = new AbortController();
+    renderSessionList();
 
     $("btnSend")?.setAttribute("disabled", "true");
     $("btnStopGen")?.classList.remove("hidden");
@@ -1014,12 +1066,23 @@
       streamInd.textContent = "Generating";
       streamInd.classList.add("busy");
     }
-    
 
-    const card = document.querySelector(`.msg-card[data-msg-id="${asstMsg.id}"]`);
-    const thinkSlot = card?.querySelector(".msg-think-slot");
-    const bodySlot = card?.querySelector(".msg-body");
-    const metricsSlot = card?.querySelector(".msg-metrics");
+    let card = null, thinkSlot = null, bodySlot = null, metricsSlot = null, renderLive = null, trace = null;
+    let renderedReasoning = null;
+    const bindLiveDom = () => {
+      if (state.activeSessionId !== sess.id) return false;
+      if (card && card.isConnected && card.dataset.msgId === asstMsg.id) return true;
+      card = document.querySelector(`.msg-card[data-msg-id="${asstMsg.id}"]`);
+      if (!card) return false;
+      thinkSlot = card.querySelector(".msg-think-slot");
+      bodySlot = card.querySelector(".msg-body");
+      metricsSlot = card.querySelector(".msg-metrics");
+      if (state.isStreaming) bodySlot?.classList.add("streaming");
+      renderLive = bodySlot ? window.WizzaRender.stream(bodySlot) : null;
+      trace = thinkSlot?.querySelector(".think-body") || null;
+      renderedReasoning = null;
+      return true;
+    };
 
     const tStart = performance.now();
     const run = window.wizzaUI?.startRun?.(sess, asstMsg, localNative, state.abortCtrl.signal);
@@ -1029,90 +1092,127 @@
     let reasonAccum = "";
 
     let usage = null;
-    let frame = 0, lastPaint = -Infinity, codePending=false, writingCode=false;
-    const sc = $("chatScroll");
-    bodySlot.classList.add("streaming");
-    const renderLive=window.WizzaRender.stream(bodySlot);
-    bodySlot.replaceChildren();
-    state.chatPhase="Pending";
+    let frame = 0, paintTimer = 0, lastPaint = -Infinity, codePending = false, writingCode = false;
+    if (bindLiveDom()) {
+      bodySlot.replaceChildren();
+      thinkSlot.replaceChildren();
+    }
+    state.chatPhase = "Pending";
     paintChatState(state.telemetry);
-    if(localNative) void pollTelemetry();
-    thinkSlot.replaceChildren();
-    let trace;
+    if (localNative) void pollTelemetry();
     // Measure streamed reasoning independently of queueing and time to first token.
     let startedThinking = null, endedThinking = null, inlineThinking = false;
     let outcome = "complete";
     const updateClocks = () => {
       const now = performance.now();
-      if (trace) {
-        const label = endedThinking === null ? "Thinking · " + elapsed(now - startedThinking)
-          : thoughtLabel(endedThinking - startedThinking);
+      if (trace && trace.isConnected) {
+        const ms = endedThinking === null ? now - startedThinking : endedThinking - startedThinking;
         const summary = trace.previousElementSibling;
-        if (summary.textContent !== label) summary.textContent = label;
+        if (summary && summary.dataset.wzManaged === "1") {
+          const t = summary.querySelector("time");
+          const next = elapsed(ms);
+          if (t && t.textContent !== next) t.textContent = next;
+        } else if (summary) {
+          const label = endedThinking === null ? "Thinking · " + elapsed(ms)
+            : thoughtLabel(ms);
+          if (summary.textContent !== label) summary.textContent = label;
+        }
       }
-      if (state.isStreaming) metricsSlot.textContent = "Elapsed " + elapsed(now - tStart);
+      if (state.isStreaming && metricsSlot?.isConnected && state.activeSessionId === sess.id) {
+        metricsSlot.textContent = "Elapsed " + elapsed(now - tStart);
+      }
     };
     const clockTimer = setInterval(updateClocks, 200);
     updateClocks();
-    let renderedReasoning = null;
     const flushDom = (streaming) => {
-      const follow = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 110;
-      if(codePending && streaming){
-        const draft=run?.writing?.();
-        writingCode=!!draft;
-        if(writingCode && startedThinking!==null)endedThinking ??= performance.now();
-        window.wizzaUI?.liveCode?.(asstMsg,draft);
-        codePending=false;
+      if (codePending && streaming) {
+        const draft = run?.writing?.();
+        writingCode = !!draft;
+        if (writingCode && startedThinking !== null) endedThinking ??= performance.now();
+        if (state.activeView === "chat" && state.activeSessionId === sess.id) {
+          window.wizzaUI?.liveCode?.(asstMsg, draft);
+        }
+        codePending = false;
       }
       const responseParts = splitThinkAndAnswer(rawAccum, reasonAccum);
       const parsed = run?.visible?.(responseParts) ?? responseParts;
       asstMsg.content = parsed.answer;
       asstMsg.think = parsed.think;
+      // Avoid a partial <think> tag flashing before the next network chunk.
+      const visible = streaming ? parsed.answer.replace(/<(?:t(?:h(?:i(?:n(?:k)?)?)?)?)?$/, "") : parsed.answer;
+      const phase = writingCode ? "Writing code" : visible.trim() ? "Answering" : parsed.think ? "Thinking" : null;
+      if (streaming && phase && state.chatPhase !== phase) {
+        state.chatPhase = phase;
+        if (streamInd) streamInd.textContent = phase;
+        paintChatState(state.telemetry);
+      }
+      if (streaming && (state.activeView !== "chat" || !bindLiveDom())) return;
+      if (!streaming && !bindLiveDom()) return;
       if (parsed.think) {
-        if (!trace) {
+        if (!trace || !trace.isConnected) {
           thinkSlot.innerHTML = '<details class="think-details"><summary>Reasoning</summary><div class="think-body"></div></details>';
           trace = thinkSlot.querySelector(".think-body");
           trace.parentElement.ontoggle = () => {
-            if (trace.parentElement.open) renderReasoning(trace, asstMsg.think);
+            if (trace && trace.parentElement.open) renderReasoning(trace, asstMsg.think);
           };
         }
         if ((trace.parentElement.open || !streaming) && renderedReasoning !== parsed.think) {
           renderReasoning(trace, parsed.think);
           renderedReasoning = parsed.think;
         }
+        window.wizzaUI?.syncThink?.(
+          asstMsg,
+          streaming && endedThinking === null,
+          startedThinking === null ? null : Math.round((endedThinking ?? performance.now()) - startedThinking)
+        );
         if (streaming) updateClocks();
       }
       if (!streaming) bodySlot.classList.remove("streaming");
-      // Avoid a partial <think> tag flashing before the next network chunk.
-      const visible=streaming ? parsed.answer.replace(/<(?:t(?:h(?:i(?:n(?:k)?)?)?)?)?$/,"") : parsed.answer;
-      renderLive(visible,streaming);
-      const phase = writingCode ? "Writing code" : visible.trim() ? "Answering" : parsed.think ? "Thinking" : null;
-      if(streaming && phase && state.chatPhase!==phase){
-        state.chatPhase=phase;
-        if(streamInd)streamInd.textContent=phase;
-        paintChatState(state.telemetry);
-      }
-      if (follow) sc.scrollTop = sc.scrollHeight;
+      renderLive(visible, streaming);
+      scrollToBottom(false);
     };
-    const paint = now => {
-      if (now - lastPaint < (codePending || rawAccum.length>16000 ? 64 : 16)) {
-        frame = requestAnimationFrame(paint);
-        return;
-      }
+    const paint = () => {
+      if (frame) cancelAnimationFrame(frame);
+      if (paintTimer) clearTimeout(paintTimer);
       frame = 0;
-      lastPaint = now;
+      paintTimer = 0;
       flushDom(true);
+      lastPaint = performance.now();
     };
     const scheduleFlush = () => {
+      if (state.activeView !== "chat" || state.activeSessionId !== sess.id) {
+        if (!paintTimer) {
+          paintTimer = setTimeout(() => {
+            paintTimer = 0;
+            const responseParts = splitThinkAndAnswer(rawAccum, reasonAccum);
+            const parsed = run?.visible?.(responseParts) ?? responseParts;
+            asstMsg.content = parsed.answer;
+            asstMsg.think = parsed.think;
+          }, 120);
+        }
+        return;
+      }
       // Paint the first delta immediately. Electron can suspend animation frames
-      // while a view is occluded even though its stream is still delivering data.
-      const now=performance.now();
-      if(now-lastPaint >= (codePending || rawAccum.length>16000 ? 64 : 16)){
-        if(frame)cancelAnimationFrame(frame);
-        frame=0;
-        lastPaint=now;
+      // while a window is hidden or occluded even though its stream is still delivering data.
+      if (lastPaint === -Infinity) {
+        paint();
+        return;
+      }
+      if (frame || paintTimer) return;
+      const minGap = codePending || rawAccum.length > 16000 ? 72 : 24;
+      const elapsedPaint = performance.now() - lastPaint;
+      if (elapsedPaint >= minGap && !document.hidden) {
+        frame = requestAnimationFrame(paint);
+        paintTimer = setTimeout(paint, 64);
+      } else {
+        paintTimer = setTimeout(paint, Math.max(16, minGap - elapsedPaint));
+      }
+    };
+    state.reattachStream = () => {
+      if (state.activeView === "chat" && state.activeSessionId === sess.id && bindLiveDom()) {
         flushDom(true);
-      }else if(!frame && !document.hidden)frame=requestAnimationFrame(paint);
+        window.wizzaUI?.repaintCard?.(asstMsg);
+      }
     };
 
     const headers = { "Content-Type": "application/json" };
@@ -1127,7 +1227,7 @@
       const withFiles = apiMessages.some(m => m.attachments?.length);
       if (withFiles && !localNative) throw Error("Files stay local. Switch back to Wizza.");
       if (withFiles && streamInd) streamInd.textContent = apiMessages.some(m=>m.attachments?.some(f=>f.image)) ? "Reading image…" : "Reading files…";
-      payload.messages = await Promise.all(apiMessages.map(async m => ({
+      payload.messages = await Promise.all(apiMessages.map(async m => m.wire || ({
         role:m.role, content:await attachments.content(m)
       })));
       run?.prepare(payload);
@@ -1163,7 +1263,7 @@
           if (done && !sseBuffer.trim()) break;
           sseBuffer += done ? decoder.decode() + "\n" : decoder.decode(value, { stream: true });
 
-          let nlIdx;
+          let nlIdx, dirty = false;
           while ((nlIdx = sseBuffer.indexOf("\n")) !== -1) {
             const line = sseBuffer.slice(0, nlIdx).trim();
             sseBuffer = sseBuffer.slice(nlIdx + 1);
@@ -1193,12 +1293,12 @@
             if (ch.finish_reason) finishReason = ch.finish_reason;
             if (ch.finish_reason === "length") outcome = "limit";
             const delta = ch.delta || ch.message || {};
-            if(run && (delta.tool_calls || delta.wizza_tool_delta)){
-              if(delta.wizza_tool_delta)run.previewDelta(delta.wizza_tool_delta);
-              if(delta.tool_calls)run.collect(delta.tool_calls);
-              codePending=true;
+            if (run && (delta.tool_calls || delta.wizza_tool_delta)) {
+              if (delta.wizza_tool_delta) run.previewDelta(delta.wizza_tool_delta);
+              if (delta.tool_calls) run.collect(delta.tool_calls);
+              codePending = true;
               tFirstToken ??= performance.now();
-              scheduleFlush();
+              dirty = true;
             }
             const dReason = delta.reasoning_content || delta.reasoning || "";
             const dContent = delta.content || "";
@@ -1216,11 +1316,11 @@
                 const offset = rawAccum.length;
                 rawAccum += dContent;
                 // A tag can span multiple SSE events.
-                if (rawAccum.indexOf("<think>", Math.max(0,offset-6)) >= 0) {
+                if (rawAccum.indexOf("<think>", Math.max(0, offset - 6)) >= 0) {
                   startedThinking ??= now;
                   inlineThinking = true;
                 }
-                if (inlineThinking && rawAccum.indexOf("</think>", Math.max(0,offset-7)) >= 0) {
+                if (inlineThinking && rawAccum.indexOf("</think>", Math.max(0, offset - 7)) >= 0) {
                   inlineThinking = false;
                   endedThinking ??= now;
                 } else if (!inlineThinking && startedThinking !== null && dContent.trim()) {
@@ -1228,9 +1328,10 @@
                 }
               }
               run?.phase(dContent && !inlineThinking ? "Answering" : "Thinking");
-              scheduleFlush();
+              dirty = true;
             }
           }
+          if (dirty) scheduleFlush();
         }
         state.abortCtrl.signal.throwIfAborted();
         writingCode=codePending=false;
@@ -1245,14 +1346,16 @@
         }
         // Tool rounds are kept in Activity. Start the next answer in the same card.
         cancelAnimationFrame(frame);
+        clearTimeout(paintTimer);
         frame = 0;
+        paintTimer = 0;
         rawAccum = reasonAccum = "";
         lastPaint = -Infinity;
         renderedReasoning = trace = null;
         startedThinking = endedThinking = null;
         inlineThinking = false;
-        thinkSlot.replaceChildren();
-        renderLive("", true);
+        thinkSlot?.replaceChildren();
+        renderLive?.("", true);
         asstMsg.content = asstMsg.think = "";
         state.chatPhase = "Pending";
         if (streamInd) streamInd.textContent = "Generating";
@@ -1273,6 +1376,9 @@
       clearInterval(clockTimer);
       if (startedThinking !== null) endedThinking ??= finishedAt;
       state.isStreaming = false;
+      state.streamingSessionId = null;
+      state.streamingMsgId = null;
+      state.reattachStream = null;
       state.chatPhase=null;
       paintChatState(state.telemetry);
       state.abortCtrl = null;
@@ -1284,9 +1390,9 @@
         streamInd.textContent = "";
         streamInd.classList.remove("busy");
       }
-      
 
       cancelAnimationFrame(frame);
+      clearTimeout(paintTimer);
       window.wizzaUI?.liveCode?.(asstMsg,null);
       flushDom(false);
       const count = run?.totals.output || usage?.completion_tokens;
@@ -1302,12 +1408,24 @@
         ttftMs: tFirstToken ? Math.round(tFirstToken - tStart) : null,
         tokens: count || null,
       };
-      if (trace) trace.previousElementSibling.textContent = thoughtLabel(asstMsg.metrics.thinkMs);
-      metricsSlot.innerHTML = buildMetricsHtml(asstMsg.metrics);
-      $("liveSpeedReadout").textContent = speed ? speed + " tok/s" : "";
+      if (bindLiveDom()) {
+        if (trace) {
+          const summary = trace.previousElementSibling;
+          if (summary && summary.dataset.wzManaged === "1") {
+            const t = summary.querySelector("time");
+            if (t && Number.isFinite(asstMsg.metrics.thinkMs)) t.textContent = elapsed(asstMsg.metrics.thinkMs);
+          } else if (summary) {
+            summary.textContent = thoughtLabel(asstMsg.metrics.thinkMs);
+          }
+        }
+        metricsSlot.innerHTML = buildMetricsHtml(asstMsg.metrics);
+        $("liveSpeedReadout").textContent = speed ? speed + " tok/s" : "";
+      }
       sess.updatedAt = Date.now();
       run?.finish(outcome);
       saveState();
+      syncContinueButton();
+      renderSessionList();
       if (localNative) void pollTelemetry();
     }
   }
@@ -1901,7 +2019,10 @@
     document.querySelectorAll(".view-pane").forEach((pane) => {
       pane.classList.toggle("active", pane.id === `view-${viewName}`);
     });
-    if (changed && viewName === "chat") scrollToBottom(true);
+    if (changed && viewName === "chat") {
+      if (state.isStreaming) state.reattachStream?.();
+      scrollToBottom(false);
+    }
   }
 
   function autoResizeInput() {
@@ -1968,7 +2089,6 @@
 
     // Sessions
     $("btnNewChat")?.addEventListener("click", () => {
-      if (state.isStreaming) return showToast("Stop generation to start a new chat");
       $("sessionSearch").value = "";
       if (getActiveSession().messages.length || draftTitle(getActiveSession())) createNewSession(true);
       else { switchView("chat"); renderSessionList(); $("chatInput").focus(); }
@@ -2144,9 +2264,41 @@
     $("chatInput").addEventListener("input", () => {rememberDraft(); autoResizeInput();});
     window.addEventListener("resize", () => { if (state.activeView==="chat") autoResizeInput(); });
     const scroll = $("chatScroll"), jump = $("jumpLatest");
+    scroll.addEventListener("wheel", (e) => {
+      if (e.deltaY < 0) chatAutoFollow = false;
+    }, { passive: true });
+    scroll.addEventListener("pointerdown", (e) => {
+      chatPointerDown = true;
+      const r = scroll.getBoundingClientRect();
+      if (e.clientX >= r.left + scroll.clientWidth - 2) chatAutoFollow = false;
+    }, { passive: true });
+    const endChatPointer = () => {
+      if (!chatPointerDown) return;
+      chatPointerDown = false;
+      if (scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop > 24) chatAutoFollow = false;
+    };
+    window.addEventListener("pointerup", endChatPointer, { passive: true });
+    window.addEventListener("pointercancel", endChatPointer, { passive: true });
+    scroll.addEventListener("touchstart", () => { chatAutoFollow = false; }, { passive: true });
+    document.addEventListener("keydown", (e) => {
+      if (state.activeView === "chat" && ["PageUp", "ArrowUp", "Home"].includes(e.key) &&
+          !e.target.closest("input,textarea,[contenteditable]")) {
+        chatAutoFollow = false;
+      }
+    });
     scroll.addEventListener("scroll", () => {
-      jump.hidden = scroll.scrollHeight-scroll.scrollTop-scroll.clientHeight < 130;
-    }, {passive:true});
+      const dist = scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop;
+      jump.hidden = dist < 130;
+      if (expectedScrollTop !== null && Math.abs(scroll.scrollTop - expectedScrollTop) <= 2) {
+        expectedScrollTop = null;
+        lastChatScrollTop = scroll.scrollTop;
+        return;
+      }
+      expectedScrollTop = null;
+      if (scroll.scrollTop < lastChatScrollTop - 2) chatAutoFollow = false;
+      else if (dist <= 20 && !chatPointerDown) chatAutoFollow = true;
+      lastChatScrollTop = scroll.scrollTop;
+    }, { passive: true });
     jump.onclick = () => scrollToBottom(true);
     $("chatInput")?.addEventListener("keydown", (e) => {
       if (e.key === "Enter" && !e.shiftKey && !e.isComposing && !e.repeat) {
@@ -2160,15 +2312,18 @@
     });
     $("btnExportChat")?.addEventListener("click", exportCurrentChatMarkdown);
     $("btnClearChat")?.addEventListener("click", async () => {
-      if (state.isStreaming) return;
       const sess = getActiveSession();
+      if (state.isStreaming && state.streamingSessionId === sess?.id) {
+        return showToast("Stop generation before clearing this chat");
+      }
       if (!sess?.messages.length) return;
       const approved = window.wizzaConfirm
         ? await window.wizzaConfirm("clearChat", sess.title)
         : confirm("Clear all messages in this chat?");
-      if (approved && !state.isStreaming && sess === getActiveSession()) {
+      if (approved && !(state.isStreaming && state.streamingSessionId === sess.id) && sess === getActiveSession()) {
         textDrafts.delete(sess.id);
         attachments.clear(sess);
+        window.WizzaForgetTraces?.(sess.messages.map(m => m.id));
         sess.messages = [];
         sess.title = "New chat";
         saveState();
@@ -2205,6 +2360,14 @@
       const regenBtn = e.target.closest(".act-regen-msg");
       if (regenBtn) {
         regenerateLast();
+        return;
+      }
+      if (e.target.closest(".act-continue-msg")) {
+        if (state.isStreaming) {
+          showToast("Wait for the active stream to finish");
+          return;
+        }
+        sendPrompt("Continue where you stopped, without redoing what is already done.");
       }
     });
 

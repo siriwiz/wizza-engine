@@ -41,7 +41,7 @@ document.addEventListener('DOMContentLoaded', () => {
     button('wz-choose','Choose folder','folder','Choose folder…')+button('wz-disconnect','Disconnect folder','close','Disconnect folder')+
     '</div>'+
     '<dialog id="wz-browser"><form method="dialog"><div><strong>Project files</strong>'+button('wz-dismiss','Close','close')+'</div><input id="wz-filter" placeholder="Filter files" aria-label="Filter files"><section></section></form></dialog>'+
-    '<dialog id="wz-review"><form method="dialog"><h3></h3><p></p><div class="wz-review-body"><div class="wz-before"><b>Before</b><pre></pre></div><div class="wz-after"><b>Proposed file</b><pre></pre></div></div><footer><button value="cancel" autofocus>Decline</button><button value="apply">Save changes</button></footer></form></dialog>');
+    '<dialog id="wz-review"><form method="dialog"><h3></h3><p></p><div class="wz-review-tabs" hidden></div><div class="wz-review-body"><div class="wz-before"><b>Before</b><pre></pre></div><div class="wz-after"><b>Proposed file</b><pre></pre></div></div><footer><button value="cancel" autofocus>Decline</button><button value="apply">Save changes</button></footer></form></dialog>');
   dock.insertAdjacentHTML('afterbegin','<details id="wz-todo" hidden><summary>'+icon('plan')+'<b>To-dos</b><span role="status"></span>'+icon('down')+'</summary><ol></ol></details>');
   dock.querySelector('.composer').insertAdjacentHTML('afterend',
     '<div id="wz-footer"><div><button id="wz-folder" aria-label="Choose workspace folder" aria-haspopup="dialog" popovertarget="wz-menu">'+icon('folder')+'<span>Connect workspace</span>'+icon('down')+'</button>'+
@@ -51,15 +51,47 @@ document.addEventListener('DOMContentLoaded', () => {
     '<div id="wz-tabs" role="tablist" aria-label="Open previews"></div>'+
     button('wz-expand','Expand workspace','expand')+button('wz-close','Close workspace','close')+'</div>'+
     '<aside id="wz-panel" hidden aria-label="Chat workspace"><div id="wz-canvas"><div class="wz-toolbar">'+
-    '<div class="wz-modes"><button id="wz-render" title="Preview in offline sandbox">'+icon('eye')+'Preview</button><button id="wz-source">'+icon('code')+'Code</button></div>'+
+    '<div class="wz-modes"><button id="wz-render" title="Preview in sandbox">'+icon('eye')+'Preview</button><button id="wz-source">'+icon('code')+'Code</button></div>'+
     '<button id="wz-file-trigger" popovertarget="wz-files">'+icon('folder')+'Files'+icon('down')+'</button><div popover id="wz-files" aria-label="All preview files"></div>'+
-    button('wz-phone','Mobile width','phone')+button('wz-reload','Reload preview','reload')+
+    button('wz-cdn','Trusted CDNs enabled — click to disable','globe')+button('wz-phone','Mobile width','phone')+button('wz-reload','Reload preview','reload')+
     button('wz-copy','Copy source','copy')+button('wz-save','Save file','download')+'</div>'+
-    '<div id="wz-stage"></div></div></aside>');
+    '<div id="wz-stage"></div>'+
+    '<div id="wz-preview-alert" class="wz-preview-alert" role="alert" hidden><span></span><button type="button" id="wz-alert-cdn" hidden>Allow CDNs &amp; reload</button><button type="button" id="wz-alert-dismiss">Dismiss</button></div></div></aside>');
   window.WizzaTools.mount({ui,icon,el,button});
-  const panel=$('wz-panel'), todo=$('wz-todo'), picker=$('wz-files'), stage=$('wz-stage'), agent=$('wz-agent');
-  let current, active, items=[], selected, mode='preview', tab='', planOwner, agentOn=true;
+  const panel=$('wz-panel'), todo=$('wz-todo'), picker=$('wz-files'), stage=$('wz-stage'), agent=$('wz-agent'), alertBar=$('wz-preview-alert');
+  let current, active, items=[], selected, mode='preview', tab='', planOwner, agentOn=true, allowCdn=true;
+  let activePreviewFrame=null, activePreviewToken='', previewSeq=0;
   try { agentOn=localStorage.getItem('wizza.agent')!=='off'; } catch {}
+  try { allowCdn=localStorage.getItem('wizza.preview.cdn')!=='off'; } catch {}
+  const stopPreviewServer=()=>{if(ui.local())window.wizzaHost?.project?.('preview_stop','').catch?.(()=>{});};
+  function syncCdnButton(){
+    const b=$('wz-cdn');
+    if(!b)return;
+    b.setAttribute('aria-pressed',String(allowCdn));
+    b.title=allowCdn?'Trusted CDNs enabled (Three.js, fonts, CSS) — click to disable':'Offline sandbox — click to allow trusted CDNs';
+    b.setAttribute('aria-label',b.title);
+  }
+  function hideAlert(){
+    if(!alertBar)return;
+    alertBar.hidden=true;
+    alertBar.querySelector('span').textContent='';
+    $('wz-alert-cdn').hidden=true;
+  }
+  function showAlert(msg,{offerCdn=false}={}){
+    if(!alertBar)return;
+    alertBar.querySelector('span').textContent=String(msg||'');
+    $('wz-alert-cdn').hidden=!(offerCdn && !allowCdn);
+    alertBar.hidden=false;
+  }
+  syncCdnButton();
+  window.addEventListener('message',event=>{
+    const data=event.data;
+    if(!data || !activePreviewFrame || event.source!==activePreviewFrame.contentWindow)return;
+    if(data.__wzPreviewEvent!=='error' && data.__wzPreviewEvent!=='csp')return;
+    if(!activePreviewToken || data.token!==activePreviewToken)return;
+    const prefix=data.__wzPreviewEvent==='csp'?'Blocked external resource: ':'Preview error: ';
+    showAlert(prefix+String(data.message||''),{offerCdn:data.__wzPreviewEvent==='csp'});
+  });
   const folder=$('wz-folder'), menu=$('wz-menu');
   const project=(action,id)=>window.wizzaHost.project(action,id);
   let choosing=false;
@@ -116,6 +148,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const session=ui.session();
     if(session.project?.id!==value?.id){
       manual.clear();
+      stopPreviewServer();
       ui.closeWorkspace();
       rebuildFiles();
     }
@@ -163,20 +196,76 @@ document.addEventListener('DOMContentLoaded', () => {
   ui.chooseFolder=chooseFolder;
   $('wz-choose').onclick=()=>chooseFolder(connect);
   $('wz-disconnect').onclick=()=>connect(null);
-  function review({name,before,after},signal) {
+  function review(proposal,signal) {
     return new Promise(resolve=>{
       const dialog=$('wz-review');
-      dialog.querySelector('h3').textContent=before===null?'Create file':'Review changes';
-      dialog.querySelector('p').textContent=ui.session().project.folder+'\\'+name;
+      const folderPath=ui.session().project.folder;
       const old=dialog.querySelector('.wz-before');
-      old.hidden=before===null;
-      old.querySelector('pre').textContent=before||'';
-      dialog.querySelector('.wz-after pre').textContent=after;
+      const next=dialog.querySelector('.wz-after');
+      const tabs=dialog.querySelector('.wz-review-tabs');
+      const apply=dialog.querySelector('[value=apply]');
+      const titleEl=dialog.querySelector('h3');
+      const pathEl=dialog.querySelector('p');
+      tabs.hidden=true;
+      tabs.replaceChildren();
+      apply.classList.remove('wz-danger');
+      old.querySelector('b').textContent='Before';
+      next.querySelector('b').textContent='Proposed file';
+      if(proposal.kind==='delete'){
+        titleEl.textContent='Delete file';
+        pathEl.textContent=folderPath+'\\'+proposal.name;
+        old.hidden=false;
+        old.querySelector('b').textContent='File to delete';
+        old.querySelector('pre').textContent=proposal.before||'';
+        next.hidden=true;
+        next.querySelector('pre').textContent='';
+        apply.textContent='Delete file';
+        apply.classList.add('wz-danger');
+      }else if(proposal.kind==='move'){
+        titleEl.textContent='Move file';
+        pathEl.textContent=folderPath+'\\'+proposal.from+' → '+proposal.name;
+        old.hidden=true;
+        old.querySelector('pre').textContent='';
+        next.hidden=false;
+        next.querySelector('b').textContent='File contents';
+        next.querySelector('pre').textContent=proposal.before||'';
+        apply.textContent='Move file';
+      }else if(proposal.kind==='patch_set' && Array.isArray(proposal.files)){
+        titleEl.textContent='Review changes ('+proposal.files.length+' files)';
+        const show=idx=>{
+          const entry=proposal.files[idx];
+          pathEl.textContent=folderPath+'\\'+entry.name;
+          old.hidden=false;
+          next.hidden=false;
+          old.querySelector('pre').textContent=entry.before||'';
+          next.querySelector('pre').textContent=entry.after||'';
+          [...tabs.children].forEach((b,i)=>b.setAttribute('aria-pressed',String(i===idx)));
+        };
+        tabs.hidden=false;
+        proposal.files.forEach((entry,i)=>{
+          const b=el('button',entry.name);
+          b.type='button';
+          b.onclick=()=>show(i);
+          tabs.append(b);
+        });
+        show(0);
+        apply.textContent='Save all changes';
+      }else{
+        titleEl.textContent=proposal.before===null?'Create file':'Review changes';
+        pathEl.textContent=folderPath+'\\'+proposal.name;
+        old.hidden=proposal.before===null;
+        next.hidden=false;
+        old.querySelector('pre').textContent=proposal.before||'';
+        next.querySelector('pre').textContent=proposal.after||'';
+        apply.textContent='Save changes';
+      }
       const stop=()=>dialog.close('cancel');
       signal.addEventListener('abort',stop,{once:true});
       dialog.returnValue='';
       dialog.onclose=()=>{
         signal.removeEventListener('abort',stop);
+        tabs.replaceChildren();
+        tabs.hidden=true;
         dialog.querySelectorAll('pre').forEach(p=>p.textContent='');
         resolve(dialog.returnValue==='apply' && !signal.aborted);
       };
@@ -239,14 +328,21 @@ document.addEventListener('DOMContentLoaded', () => {
     return window.WizzaHarness.start(session,msg,local,local && agentOn,changed,ui.contextLength,signal,review);
   };
   function changed(msg) {
-    const scroll=$('chatScroll');
-    const follow=scroll.scrollHeight-scroll.clientHeight-scroll.scrollTop<110;
     const event=msg.run.events.at(-1);
     if (msg.run.status!=='running') active=null;
-    if ((event.tool==='publish_artifact' || event.tool==='edit_artifact') && !event.pending || !active) rebuildFiles();
-    if (event.tool==='update_plan' && !event.pending || !active) paintPlan();
-    paintCard(msg);
-    if(follow)scroll.scrollTop=scroll.scrollHeight;
+    const card=list.querySelector('.msg-card[data-msg-id="'+msg.id+'"]');
+    if (card && ui.session().messages.includes(msg)) {
+      if ((event.tool==='publish_artifact' || event.tool==='edit_artifact' || event.tool==='create_file' || event.tool==='apply_patch' || event.tool==='apply_patch_set' || event.tool==='delete_file' || event.tool==='move_file') && !event.pending || !active) rebuildFiles();
+      if (event.tool==='update_plan' && !event.pending || !active) paintPlan();
+      paintCard(msg,card);
+      ui.scrollChat?.(false);
+    }
+    if (msg.run.status!=='running') {
+      const cards=[...list.children];
+      ui.session().messages.forEach((m,i)=>{
+        if(m.role==='assistant' && m.run?.checkpoints?.length && cards[i])paintEdits(m,cards[i]);
+      });
+    }
     ui.refreshUsage(ui.telemetry());
   }
   const short=n=>n==null?'—':n<1000?String(n):new Intl.NumberFormat('en-US',{notation:'compact',maximumFractionDigits:1}).format(n).replace('K','k');
@@ -328,15 +424,20 @@ document.addEventListener('DOMContentLoaded', () => {
   const activities={
     update_plan:['plan','Updating plan'],publish_artifact:['preview','Preparing preview'],
     read_artifact:['file','Reading preview'],edit_artifact:['pencil','Editing preview'],
-    search_web:['globe','Searching the web'],list_files:['folder','Listing files'],
-    glob_files:['search','Matching files'],search_files:['search','Searching files'],
-    find_symbol:['search','Finding symbol'],code_outline:['file','Reading code outline'],
-    read_files:['copy','Reading files'],read_file:['file','Reading file'],
-    read_tool_output:['file','Reading output'],create_file:['pencil','Creating file'],
-    make_directory:['folder','Creating folder'],apply_patch:['pencil','Editing file'],
-    check_diagnostics:['code','Checking syntax'],run_node_check:['terminal','Running Node check'],
-    run_command:['terminal','Running PowerShell'],git_status:['git','Checking Git status'],
-    git_history:['git','Reading Git history'],git_diff:['git','Reviewing changes']
+    search_web:['globe','Searching the web'],read_web_page:['globe','Reading web page'],
+    list_files:['folder','Listing files'],glob_files:['search','Matching files'],
+    search_files:['search','Searching files'],find_symbol:['search','Finding symbol'],
+    code_outline:['file','Reading code outline'],read_files:['copy','Reading files'],
+    read_file:['file','Reading file'],read_tool_output:['file','Reading output'],
+    create_file:['pencil','Creating file'],make_directory:['folder','Creating folder'],
+    apply_patch:['pencil','Editing file'],apply_patch_set:['pencil','Editing files'],
+    move_file:['folder','Moving file'],delete_file:['close','Deleting file'],
+    check_diagnostics:['code','Checking syntax'],inspect_preview:['eye','Inspecting preview'],
+    run_node_check:['terminal','Running Node check'],run_command:['terminal','Running PowerShell'],
+    start_project_job:['terminal','Starting background job'],list_project_jobs:['terminal','Listing jobs'],
+    job_status:['terminal','Reading job status'],stop_project_job:['terminal','Stopping job'],
+    git_status:['git','Checking Git status'],git_history:['git','Reading Git history'],
+    git_diff:['git','Reviewing changes']
   };
   const toolIcon=name=>activities[name]?.[0]||(name?.startsWith('mcp_')?'agent':'activity');
   function statusOf(event){
@@ -411,16 +512,43 @@ document.addEventListener('DOMContentLoaded', () => {
       time.textContent='';
     }
   }
+  function formatDur(ms) {
+    if (!Number.isFinite(ms) || ms < 0) return '';
+    return ms < 1 ? '<1ms' : ms < 1000 ? Math.round(ms) + 'ms' : ms < 60000 ? (ms / 1000).toFixed(1) + 's' : Math.floor(ms / 60000) + 'm ' + Math.floor(ms % 60000 / 1000) + 's';
+  }
+  function formatThinkDur(ms) {
+    if (!Number.isFinite(ms) || ms < 0) return '';
+    return ms < 60000 ? (ms / 1000).toFixed(1) + 's' : Math.floor(ms / 60000) + 'm ' + Math.floor(ms % 60000 / 1000) + 's';
+  }
   function toolRow(e) {
     const row=el('details','','wz-row');
-    if(e.kind==='thought'||e.kind==='recovery') {
+    if(e.kind==='thought') {
+      row.className='wz-row wz-thought';
+      row.dataset.key='thought:'+(e.ms||0)+':'+e.detail.length;
       const head=el('summary','');
-      head.innerHTML=icon(e.kind==='thought'?'bulb':'reload');
+      head.innerHTML=icon('bulb');
+      const snippet=e.detail.replace(/\s+/g,' ').trim().slice(0,130);
+      const small=el('small',snippet);
+      small.title=snippet;
+      head.append(el('span','Thought'),small);
+      if(Number.isFinite(e.duration))head.append(el('time',formatThinkDur(e.duration)));
+      head.insertAdjacentHTML('beforeend',icon('down'));
+      const body=el('div','','wz-thought-body');
+      body.innerHTML=window.WizzaRender.plain(e.detail);
+      row.append(head,body);
+      return row;
+    }
+    if(e.kind==='recovery') {
+      row.className='wz-row wz-recovery';
+      row.dataset.key='recovery:'+(e.ms||0);
+      const head=el('summary','');
+      head.innerHTML=icon('reload');
       head.append(el('span',e.label),el('small',e.detail.slice(0,120)));
       head.insertAdjacentHTML('beforeend',icon('down'));
       row.append(head,el('pre',e.detail));
       return row;
     }
+    row.dataset.key=(e.children?'batch:':'tool:')+e.tool+':'+(e.ms||0)+':'+(e.detail||'').slice(0,40);
     row.classList.toggle('failed',!!e.error);
     const head=el('summary','');
     const key=toolIcon(e.tool);
@@ -432,8 +560,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const detail=el('small',e.detail||'');
     detail.title=e.detail||'';
     head.append(detail);
-    const ms=e.duration;
-    const time=e.pending?'Running':ms<1?'<1ms':ms<1000?ms+'ms':ms<60000?(ms/1000).toFixed(1)+'s':Math.floor(ms/60000)+'m '+Math.floor(ms%60000/1000)+'s';
+    const time=e.pending?'Running':formatDur(e.duration);
     head.append(el('time',time));
     head.insertAdjacentHTML('beforeend',icon(e.pending?'activity':e.error?'error':'done')+icon('down'));
     row.append(head);
@@ -453,12 +580,93 @@ document.addEventListener('DOMContentLoaded', () => {
         sources.append(link);
       }
       row.append(sources);
+    }else if(e.tool==='read_web_page' && e.sourceUrl){
+      const sources=el('div','','wz-sources');
+      try{
+        const url=new URL(e.sourceUrl);
+        if(/^https?:$/.test(url.protocol)&&!url.username&&!url.password&&!url.port){
+          const link=el('a','');
+          link.href=url.href;link.title=url.href;link.target='_blank';link.rel='noopener noreferrer';
+          link.append(el('small',url.hostname),el('strong',e.sourceTitle||url.href));
+          sources.append(link);
+        }
+      }catch{}
+      row.append(sources);
     }else if(e.children)row.append(...e.children.map(toolRow));
     else row.append(el('pre',e.output||e.detail||'Working…'));
     return row;
   }
+  function syncThinkSlot(m,card,liveThinking=false,thinkMs=null) {
+    card ||= list.querySelector('.msg-card[data-msg-id="'+m.id+'"]');
+    if(!card || card.dataset.msgId!==m.id)return;
+    const slot=card.querySelector('.msg-think-slot');
+    if(!slot)return;
+    const section=card.querySelector('.wz-events');
+    const events=m.run?.events||[];
+    const actions=events.filter(e=>e.tool || e.kind==='thought' || e.kind==='recovery');
+    const duplicated=Boolean(m.think) && events.some(e=>e.kind==='thought' && e.detail===m.think);
+    const details=slot.querySelector('.think-details');
+    if(!m.think || duplicated) {
+      slot.hidden=true;
+      if(section)section.classList.remove('wz-think-only');
+      if(details?.dataset.autoOpened==='1'){
+        details.open=false;
+        delete details.dataset.autoOpened;
+      }
+      return;
+    }
+    slot.hidden=false;
+    if(!details)return;
+    const summary=details.querySelector(':scope > summary');
+    if(summary){
+      if(summary.dataset.wzManaged!=='1'){
+        summary.dataset.wzManaged='1';
+        summary.innerHTML=icon('bulb')+'<span>Thought</span><small></small><time></time>'+icon('down');
+      }
+      const snippet=m.think.replace(/\s+/g,' ').trim().slice(0,130);
+      const small=summary.querySelector('small');
+      if(small && small.textContent!==snippet){
+        small.textContent=snippet;
+        small.title=snippet;
+      }
+      const time=summary.querySelector('time');
+      const durMs=Number.isFinite(thinkMs)?thinkMs:m.metrics?.thinkMs;
+      if(time){
+        const dur=formatThinkDur(durMs);
+        if(time.textContent!==dur)time.textContent=dur;
+      }
+    }
+    const thinkOnlyLive=m===active && !actions.length && Boolean(m.think);
+    if(section)section.classList.toggle('wz-think-only',thinkOnlyLive);
+    if(thinkOnlyLive){
+      if(!details.open){
+        details.open=true;
+        details.dataset.autoOpened='1';
+      }
+      const body=details.querySelector(':scope > .think-body');
+      if(body && liveThinking && !body.textContent && m.think){
+        body.innerHTML=window.WizzaRender.plain(m.think);
+      }
+    }else if(details.dataset.autoOpened==='1'){
+      details.open=false;
+      delete details.dataset.autoOpened;
+    }
+  }
+  ui.syncThink=(m,liveThinking=false,thinkMs=null)=>{
+    const card=list.querySelector('.msg-card[data-msg-id="'+m.id+'"]');
+    if(!card || card.dataset.msgId!==m.id)return;
+    if(m.run && !card.querySelector('.wz-events'))paintCard(m,card);
+    else syncThinkSlot(m,card,liveThinking,thinkMs);
+  };
+  ui.repaintCard=m=>{
+    const card=list.querySelector('.msg-card[data-msg-id="'+m.id+'"]');
+    if(!card)return;
+    paintCard(m,card);
+    paintPlan();
+    rebuildFiles();
+  };
   function paintCard(m,card) {
-    card ||= list.lastElementChild;
+    card ||= list.querySelector('.msg-card[data-msg-id="'+m.id+'"]');
     if (!card || card.dataset.msgId!==m.id) return;
     let bar=card.querySelector('.wz-trace');
     const events=m.run?.events||[], actions=events.filter(e=>e.tool || e.kind==='thought' || e.kind==='recovery');
@@ -468,7 +676,11 @@ document.addEventListener('DOMContentLoaded', () => {
       bar=el('div','','wz-trace');
       card.querySelector('.msg-body').before(bar);
     }
-    if(m!==active)card.querySelector('.msg-foot').before(bar);
+    if(m!==active){
+      const edits=card.querySelector('.wz-edits');
+      if(edits)edits.before(bar);
+      else card.querySelector('.msg-foot').before(bar);
+    }
     bar.hidden=m!==active && !actions.length && !m.think;
     let section=bar.querySelector('.wz-events');
     if(!section){
@@ -476,27 +688,112 @@ document.addEventListener('DOMContentLoaded', () => {
       section.open=document.documentElement.dataset.activity==='open';
       bar.append(section);
     }
-    const states=[...section.querySelectorAll('.wz-row')].map(e=>e.open);
+    const openKeys=new Set([...section.querySelectorAll('.wz-row[open]')].map(e=>e.dataset.key).filter(Boolean));
     updateProcess(section,m===active,events.at(-1),actions.filter(e=>e.tool).length);
     for(const child of [...section.children])if(child!==section.firstElementChild && child!==slot)child.remove();
     if(slot.parentElement!==section)section.append(slot);
     slot.before(...groupTools(actions).map(toolRow));
-    if(m!==active && m.think && slot.querySelector('summary')) {
-      const title=slot.querySelector('summary');
-      title.innerHTML=icon('bulb')+'<span>Thought</span>';
-      title.append(el('small',m.think.replace(/\s+/g,' ').slice(0,120)));
-      title.insertAdjacentHTML('beforeend',icon('down'));
-    }
+    syncThinkSlot(m,card,m===active && events.at(-1)?.label==='Thinking');
     for(const [key,label] of [['memory','Memory used'],['skills','Skills loaded']]) {
       if(!m.run?.[key]?.length)continue;
       const extra=el('details','','wz-row wz-extra'), head=el('summary','');
+      extra.dataset.key='extra:'+key;
       head.innerHTML=icon(key==='skills'?'plan':'memory');
       head.append(el('span',label),el('b',String(m.run[key].length)));
       head.insertAdjacentHTML('beforeend',icon('down'));
       extra.append(head,el('pre',m.run[key].join('\n')));
       section.append(extra);
     }
-    section.querySelectorAll('.wz-row').forEach((row,i)=>row.open=states[i]||false);
+    section.querySelectorAll('.wz-row').forEach(row=>{if(row.dataset.key && openKeys.has(row.dataset.key))row.open=true;});
+    paintEdits(m,card);
+  }
+  async function runRevert(m,card,cpIds,singlePath,force=false){
+    const projectId=m.run?.projectId;
+    if(!projectId || ui.streaming() || ui.session().project?.id!==projectId)return;
+    if(!force){
+      const ok=await window.wizzaConfirm(singlePath?'revertFile':'rewindTurn',singlePath||cpIds.length+' checkpoints');
+      if(!ok)return;
+    }
+    const multi=!singlePath || cpIds.length>1;
+    const action=multi?'rewind_turn':'revert_checkpoint';
+    const payload=multi?{checkpointIds:cpIds,force}:{checkpointId:cpIds[0],force};
+    const res=await window.wizzaHost.project(action,projectId,payload);
+    if(res?.conflict && !force){
+      const label=singlePath||((res.paths||[]).join(', '));
+      const overwrite=await window.wizzaConfirm('forceRevert',label);
+      if(!overwrite)return;
+      return runRevert(m,card,cpIds,singlePath,true);
+    }
+    if(res?.error)return ui.toast(res.error);
+    const done=new Set(multi?(res.checkpointIds||[]):[res.checkpointId]);
+    for(const cp of m.run.checkpoints||[])if(done.has(cp.id))cp.reverted=true;
+    ui.persist();
+    paintCard(m,card);
+    rebuildFiles();
+    ui.toast(singlePath?'Reverted '+singlePath:'Rewound '+(res.count||done.size)+' change(s)');
+  }
+  function paintEdits(m,card){
+    const cps=m.run?.checkpoints;
+    let box=card.querySelector('.wz-edits');
+    if(!cps?.length){box?.remove();return;}
+    const groups=new Map();
+    for(const cp of cps){
+      let g=groups.get(cp.path);
+      if(!g){g={path:cp.path,kind:cp.kind,added:0,removed:0,ids:[],reverted:true};groups.set(cp.path,g);}
+      g.added+=cp.added||0;
+      g.removed+=cp.removed||0;
+      g.kind=cp.kind;
+      g.ids.push(cp.id);
+      if(!cp.reverted)g.reverted=false;
+    }
+    const rows=[...groups.values()];
+    const activeIds=cps.filter(c=>!c.reverted).map(c=>c.id);
+    const totalAdd=rows.reduce((n,r)=>n+r.added,0);
+    const totalDel=rows.reduce((n,r)=>n+r.removed,0);
+    const canAct=!ui.streaming() && ui.local() && ui.session().project?.id===m.run.projectId;
+    const wasOpen=box?.open??false;
+    if(!box){
+      box=el('details','','wz-edits');
+      card.querySelector('.msg-foot').before(box);
+    }
+    box.open=wasOpen;
+    const head=el('summary','');
+    head.innerHTML=icon('pencil');
+    head.append(el('span','Edited '+rows.length+(rows.length===1?' file':' files')));
+    const stats=el('span','','wz-diff-stats');
+    stats.append(el('b','+'+totalAdd,'wz-add'),el('b','-'+totalDel,'wz-del'));
+    head.append(stats);
+    if(activeIds.length && canAct){
+      const rewind=el('button','Rewind turn','wz-rewind');
+      rewind.type='button';
+      rewind.onclick=e=>{e.preventDefault();e.stopPropagation();void runRevert(m,card,activeIds,null);};
+      head.append(rewind);
+    }
+    head.insertAdjacentHTML('beforeend',icon('down'));
+    const body=el('div','','wz-edit-list');
+    const kindLabel={create:'Created',edit:'Modified',delete:'Deleted',move:'Moved'};
+    for(const r of rows){
+      const line=el('div','','wz-edit-row'+(r.reverted?' is-reverted':''));
+      line.append(el('span',r.path,'wz-edit-path'));
+      line.append(el('small',r.reverted?'Reverted':(kindLabel[r.kind]||'Changed')));
+      const d=el('span','','wz-diff-stats');
+      d.append(el('b','+'+r.added,'wz-add'),el('b','-'+r.removed,'wz-del'));
+      line.append(d);
+      if(r.kind!=='delete' && !r.reverted && canAct){
+        const openBtn=el('button','Open','wz-edit-btn');
+        openBtn.type='button';
+        openBtn.onclick=()=>void previewProject(r.path);
+        line.append(openBtn);
+      }
+      if(!r.reverted && canAct){
+        const revBtn=el('button','Revert','wz-edit-btn wz-revert');
+        revBtn.type='button';
+        revBtn.onclick=()=>void runRevert(m,card,[...r.ids].reverse(),r.path);
+        line.append(revBtn);
+      }
+      body.append(line);
+    }
+    box.replaceChildren(head,body);
   }
   function highlighted(file) {
     const lang=file.name.split('.').at(-1).replace(/[^a-z0-9]/ig,'') || 'txt';
@@ -506,7 +803,7 @@ document.addEventListener('DOMContentLoaded', () => {
     return host.querySelector('pre')||el('pre',file.content);
   }
   ui.liveCode=(msg,file)=>{
-    const card=list.lastElementChild;
+    const card=list.querySelector('.msg-card[data-msg-id="'+msg.id+'"]');
     if(!card || card.dataset.msgId!==msg.id)return;
     let box=card.querySelector('.wz-writing');
     if(!file){
@@ -695,8 +992,127 @@ document.addEventListener('DOMContentLoaded', () => {
     }));
     tabs.querySelector('[aria-pressed=true]')?.scrollIntoView({block:'nearest',inline:'nearest'});
   }
+  const PREVIEW_CDNS=[
+    'cdn.jsdelivr.net','unpkg.com','cdnjs.cloudflare.com','esm.sh','cdn.skypack.dev','ga.jspm.io',
+    'cdn.tailwindcss.com','fonts.googleapis.com','fonts.gstatic.com','ajax.googleapis.com',
+    'code.jquery.com','d3js.org','threejs.org'
+  ].map(h=>'https://'+h).join(' ');
+  function buildCsp({cdn=true,script=true}={}){
+    if(!cdn){
+      return "default-src 'none'; base-uri 'none'; form-action 'none'; img-src data: blob:; media-src data: blob:; font-src data:; style-src 'unsafe-inline'; script-src "+(script?"'unsafe-inline'":"'none'");
+    }
+    return [
+      "default-src 'none'",
+      "base-uri 'none'",
+      "form-action 'none'",
+      'img-src data: blob: '+PREVIEW_CDNS,
+      'media-src data: blob: '+PREVIEW_CDNS,
+      'font-src data: '+PREVIEW_CDNS,
+      "style-src 'unsafe-inline' "+PREVIEW_CDNS,
+      'script-src '+(script?"'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob: data: "+PREVIEW_CDNS:"'none'"),
+      'worker-src blob: '+PREVIEW_CDNS,
+      'connect-src data: blob: '+PREVIEW_CDNS
+    ].join('; ');
+  }
+  function isLocalRef(raw){
+    const v=String(raw||'').trim();
+    if(!v || v.startsWith('#') || v.startsWith('//'))return false;
+    if(/^(?:https?|data|blob|mailto|tel|javascript|about):/i.test(v))return false;
+    return true;
+  }
+  function refsLocalAssets(source){
+    if(typeof source!=='string' || !source)return false;
+    const attrRe=/<(?:script|link|img|source|video|audio|embed|object|track)\b[^>]*\b(?:src|href|data|poster)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>"']+))/gi;
+    let m;
+    while((m=attrRe.exec(source))){
+      const val=m[1]??m[2]??m[3]??'';
+      const tag=m[0].slice(1,m[0].search(/[\s>]/));
+      if(tag.toLowerCase()==='link' && !/rel\s*=\s*["']?(?:stylesheet|modulepreload|preload|icon|shortcut\s+icon|apple-touch-icon)/i.test(m[0]))continue;
+      if(isLocalRef(val))return true;
+    }
+    const importMapRe=/<script\b[^>]*type\s*=\s*["']?importmap["']?[^>]*>([\s\S]*?)<\/script>/gi;
+    while((m=importMapRe.exec(source))){
+      try{
+        const map=JSON.parse(m[1]);
+        for(const table of [map?.imports,...Object.values(map?.scopes||{})]){
+          if(!table || typeof table!=='object')continue;
+          for(const target of Object.values(table)){
+            if(typeof target==='string' && isLocalRef(target))return true;
+          }
+        }
+      }catch{}
+    }
+    if(/(?:^|[;\s{(>])(?:import|export)\s+(?:[\s\S]*?\s+from\s+)?["'](?:\.\.?\/|\/)[^"']+["']/m.test(source))return true;
+    if(/\bimport\s*\(\s*["'](?:\.\.?\/|\/)[^"']+["']\s*\)/.test(source))return true;
+    const callRe=/\b(?:fetch|\.loadAsync|\.load)\s*\(\s*["']([^"']+)["']/g;
+    while((m=callRe.exec(source))){
+      const val=m[1];
+      if(isLocalRef(val) && (/^(?:\.\.?\/|\/)/.test(val) || /\.[a-z0-9]{1,8}(?:[?#]|$)/i.test(val)))return true;
+    }
+    const cssUrlRe=/url\(\s*["']?([^"')]+)["']?\s*\)/gi;
+    while((m=cssUrlRe.exec(source))){
+      if(isLocalRef(m[1]))return true;
+    }
+    return false;
+  }
+  function injectHead(html,headSnippet){
+    const src=String(html||''), snippet=String(headSnippet||'');
+    const hasDoctype=/^\s*<!doctype\b/i.test(src);
+    const headMatch=src.match(/<head(?:\s[^>]*)?>/i);
+    const bodyIdx=src.search(/<body(?:\s|>)/i);
+    if(headMatch && (bodyIdx===-1 || headMatch.index<bodyIdx)){
+      const idx=headMatch.index+headMatch[0].length;
+      const out=src.slice(0,idx)+snippet+src.slice(idx);
+      return hasDoctype?out:'<!doctype html>'+out;
+    }
+    const htmlMatch=src.match(/<html(?:\s[^>]*)?>/i);
+    if(htmlMatch && (bodyIdx===-1 || htmlMatch.index<bodyIdx)){
+      const idx=htmlMatch.index+htmlMatch[0].length;
+      const out=src.slice(0,idx)+'<head>'+snippet+'</head>'+src.slice(idx);
+      return hasDoctype?out:'<!doctype html>'+out;
+    }
+    const doctypeMatch=src.match(/^\s*<!doctype\b[^>]*>/i);
+    if(doctypeMatch){
+      const idx=doctypeMatch[0].length;
+      return src.slice(0,idx)+'<head>'+snippet+'</head>'+src.slice(idx);
+    }
+    return '<!doctype html><head>'+snippet+'</head>'+src;
+  }
+  function findSiblingArtifact(ref,currentFile){
+    const clean=String(ref||'').split(/[?#]/,1)[0].replace(/^\.\//,'').replace(/^\/+/,'').toLowerCase();
+    if(!clean)return null;
+    const base=clean.split('/').at(-1);
+    const sameTurn=items.filter(f=>f!==currentFile && f.content && !f.projectId);
+    return sameTurn.find(f=>f.name.replace(/^\.\//,'').toLowerCase()===clean)
+      || sameTurn.find(f=>f.name.split(/[\\/]/).at(-1).toLowerCase()===base)
+      || null;
+  }
+  function inlineChatSiblings(html,currentFile){
+    let out=String(html||'');
+    out=out.replace(/<link\b[^>]*\bhref\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>"']+))[^>]*>/gi,(tag,a,b,c)=>{
+      if(!/rel\s*=\s*["']?stylesheet/i.test(tag))return tag;
+      const ref=a??b??c??'';
+      if(!isLocalRef(ref))return tag;
+      const match=findSiblingArtifact(ref,currentFile);
+      if(!match || !/\.css$/i.test(match.name))return tag;
+      return '<style>'+String(match.content).replace(/<\/style/gi,'<\\/style')+'</style>';
+    });
+    out=out.replace(/<script\b([^>]*?)\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>"']+))([^>]*)>\s*<\/script>/gi,(tag,pre,a,b,c,post)=>{
+      const ref=a??b??c??'';
+      if(!isLocalRef(ref))return tag;
+      const match=findSiblingArtifact(ref,currentFile);
+      if(!match || !/\.(?:js|mjs)$/i.test(match.name))return tag;
+      const attrs=(pre+' '+post).trim();
+      return '<script'+(attrs?' '+attrs:'')+'>'+String(match.content).replace(/<\/script/gi,'<\\/script')+'</script>';
+    });
+    return out;
+  }
   function paintPreview() {
     paintTabs();
+    const seq=++previewSeq;
+    activePreviewFrame=null;
+    activePreviewToken='';
+    hideAlert();
     stage.replaceChildren();
     const file=selected;
     panel.classList.toggle('wz-blank',!file);
@@ -711,12 +1127,64 @@ document.addEventListener('DOMContentLoaded', () => {
     $('wz-render').setAttribute('aria-pressed',String(render));
     $('wz-source').setAttribute('aria-pressed',String(!render));
     $('wz-phone').disabled=!render;
+    $('wz-cdn').disabled=!html || !render;
     $('wz-reload').disabled=!render && !file.projectId;
     if(!render) {stage.append(highlighted(file));return;}
+    if(html){
+      const prepared=file.projectId?file.content:inlineChatSiblings(file.content,file);
+      const hasLocal=refsLocalAssets(prepared);
+      if(file.projectId && hasLocal && ui.local() && window.wizzaHost?.project){
+        window.wizzaHost.project('preview_serve',file.projectId,{path:file.name,content:file.content,allowCdn}).then(res=>{
+          if(seq!==previewSeq)return;
+          if(!res || res.error || !res.url){
+            const fallback=previewFrame(file);
+            activePreviewFrame=fallback;
+            activePreviewToken=fallback._wzToken||'';
+            stage.replaceChildren(fallback);
+            showAlert('Local asset server unavailable: '+(res?.error||'failed to start'));
+            return;
+          }
+          const frame=document.createElement('iframe');
+          frame.title=file.name;
+          frame.setAttribute('sandbox','allow-scripts allow-same-origin allow-forms allow-pointer-lock allow-modals allow-downloads');
+          frame.setAttribute('allow','fullscreen; pointer-lock; autoplay; gamepad; accelerometer; gyroscope');
+          frame.allowFullscreen=true;
+          frame.tabIndex=0;
+          frame.referrerPolicy='no-referrer';
+          frame.src=res.url;
+          activePreviewFrame=frame;
+          activePreviewToken=res.token||'';
+          stage.replaceChildren(frame);
+        }).catch(()=>{
+          if(seq!==previewSeq)return;
+          const fallback=previewFrame(file);
+          activePreviewFrame=fallback;
+          activePreviewToken=fallback._wzToken||'';
+          stage.replaceChildren(fallback);
+          showAlert('Local asset server unavailable.');
+        });
+        return;
+      }
+      const frame=previewFrame(file);
+      activePreviewFrame=frame;
+      activePreviewToken=frame._wzToken||'';
+      stage.append(frame);
+      if(!file.projectId && hasLocal){
+        showAlert('This HTML references local files. Connect its project folder (or generate the sibling files in chat) to load them.');
+      }
+      return;
+    }
     stage.append(previewFrame(file));
   }
   // Serialized into the opaque preview only. No host storage or IPC bridge.
-  function offlinePage(){
+  function offlinePage(token){
+    window.addEventListener('pointerdown',()=>{try{window.focus();}catch{}},{capture:true,passive:true});
+    const emit=(kind,message)=>{
+      try{parent.postMessage({__wzPreviewEvent:kind,token,message:String(message||'').slice(0,320)},'*');}catch{}
+    };
+    window.addEventListener('error',e=>emit('error',e.message||e.error||'Runtime error'));
+    window.addEventListener('unhandledrejection',e=>emit('error',e.reason?.message||e.reason||'Unhandled promise rejection'));
+    window.addEventListener('securitypolicyviolation',e=>emit('csp','Blocked '+(e.effectiveDirective||e.violatedDirective||'resource')+(e.blockedURI?': '+e.blockedURI:'')));
     function memoryStorage(){
       const values=new Map();
       const api={
@@ -739,16 +1207,20 @@ document.addEventListener('DOMContentLoaded', () => {
       });
     }
     for(const key of ['localStorage','sessionStorage']){
-      Object.defineProperty(window,key,{value:memoryStorage(),configurable:true});
-    }
-    const cookies=new Map();
-    Object.defineProperty(document,'cookie',{
-      get:()=>[...cookies].map(([k,v])=>k+'='+v).join('; '),
-      set(value){
-        const pair=String(value).split(';',1)[0],i=pair.indexOf('=');
-        if(i>0)cookies.set(pair.slice(0,i).trim(),pair.slice(i+1));
+      try{void window[key];}catch{
+        Object.defineProperty(window,key,{value:memoryStorage(),configurable:true});
       }
-    });
+    }
+    try{void document.cookie;}catch{
+      const cookies=new Map();
+      Object.defineProperty(document,'cookie',{
+        get:()=>[...cookies].map(([k,v])=>k+'='+v).join('; '),
+        set(value){
+          const pair=String(value).split(';',1)[0],i=pair.indexOf('=');
+          if(i>0)cookies.set(pair.slice(0,i).trim(),pair.slice(i+1));
+        }
+      });
+    }
     for(const key of ['pushState','replaceState']){
       const original=history[key].bind(history);
       history[key]=(state,title,url)=>{
@@ -773,11 +1245,21 @@ document.addEventListener('DOMContentLoaded', () => {
     const html=/\.html?$/i.test(file.name),svg=/\.svg$/i.test(file.name),md=/\.md$/i.test(file.name);
     const frame=document.createElement('iframe');
     frame.title=file.name;
-    frame.setAttribute('sandbox',html?'allow-scripts allow-forms':'');
+    frame.setAttribute('sandbox',html?'allow-scripts allow-forms allow-pointer-lock allow-modals allow-downloads':'');
+    frame.setAttribute('allow','fullscreen; pointer-lock; autoplay; gamepad; accelerometer; gyroscope');
+    frame.allowFullscreen=true;
+    frame.tabIndex=0;
     frame.referrerPolicy='no-referrer';
-    const policy="default-src 'none'; base-uri 'none'; form-action 'none'; img-src data: blob:; media-src data: blob:; font-src data:; style-src 'unsafe-inline'; script-src "+(html?"'unsafe-inline'":"'none'");
+    const policy=buildCsp({cdn:html && allowCdn,script:html});
     let body=file.content;
-    if(html)body='<script>('+offlinePage.toString()+')();</script>'+body;
+    if(html){
+      if(!file.projectId)body=inlineChatSiblings(body,file);
+      const token=crypto.randomUUID?crypto.randomUUID():String(Math.random()).slice(2);
+      frame._wzToken=token;
+      const head='<meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="'+policy+'"><meta name="viewport" content="width=device-width,initial-scale=1"><script>('+offlinePage.toString()+')('+JSON.stringify(token)+');</script>';
+      frame.srcdoc=injectHead(body,head);
+      return frame;
+    }
     if(md) body='<style>body{font:16px/1.65 system-ui;margin:6%;overflow-wrap:anywhere}pre{white-space:pre-wrap;background:#eee;padding:12px}img{max-width:100%}table,td,th{border-collapse:collapse;border:1px solid #ddd;padding:6px}</style>'+window.WizzaRender.html(body);
     if(svg) body='<style>body{display:grid;min-height:100vh;place-items:center;margin:0}svg{max-width:100%;height:auto}</style>'+body;
     frame.srcdoc='<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="'+policy+'"><meta name="viewport" content="width=device-width,initial-scale=1">'+body;
@@ -792,6 +1274,21 @@ document.addEventListener('DOMContentLoaded', () => {
   }
   $('wz-render').onclick=()=>{mode='preview';paintPreview();};
   $('wz-source').onclick=()=>{mode='source';paintPreview();};
+  $('wz-cdn').onclick=()=>{
+    allowCdn=!allowCdn;
+    try{localStorage.setItem('wizza.preview.cdn',allowCdn?'on':'off');}catch{}
+    syncCdnButton();
+    hideAlert();
+    if(tab==='preview' && mode==='preview')paintPreview();
+  };
+  $('wz-alert-cdn').onclick=()=>{
+    allowCdn=true;
+    try{localStorage.setItem('wizza.preview.cdn','on');}catch{}
+    syncCdnButton();
+    hideAlert();
+    if(tab==='preview' && mode==='preview')paintPreview();
+  };
+  $('wz-alert-dismiss').onclick=hideAlert;
   $('wz-phone').onclick=()=> $('wz-phone').setAttribute('aria-pressed',String(stage.classList.toggle('mobile')));
   $('wz-reload').onclick=()=>{
     if(selected.projectId && selected.projectId===ui.session().project?.id && ui.local())return previewProject(selected.name);
@@ -826,8 +1323,11 @@ document.addEventListener('DOMContentLoaded', () => {
     trigger.title=page?'Hide preview tabs':'Show preview tabs';
     trigger.setAttribute('aria-label',trigger.title);
     stage.replaceChildren();
+    hideAlert();
+    activePreviewFrame=null;
+    activePreviewToken='';
     if(page==='preview') paintPreview();
-    if(!page) expand(false);
+    if(!page) {previewSeq++;stopPreviewServer();expand(false);}
   }
   ui.closeWorkspace=()=>{if(tab)open('');};
   $('wz-close').onclick=()=>{const b=$('wz-'+tab);open('');b?.focus();};

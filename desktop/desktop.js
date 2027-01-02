@@ -15,7 +15,13 @@
     switchModel:['Switch model?', 'Wizza will stop the current engine and load this model. Active API requests will end.', 'Switch model', 'accent',
       'M3 7h17m-4-4 4 4-4 4M21 17H4m4-4-4 4 4 4'],
     quit:['Close Wizza?', 'Closing Wizza will stop the local engine, unload the model and end active API requests.', 'Close Wizza', 'warning',
-      'M10 4H5a1 1 0 0 0-1 1v14a1 1 0 0 0 1 1h5m4-13 5 5-5 5m5-5H9']
+      'M10 4H5a1 1 0 0 0-1 1v14a1 1 0 0 0 1 1h5m4-13 5 5-5 5m5-5H9'],
+    revertFile:['Revert file?', 'Restore this file to its state before Wizza edited it.', 'Revert file', 'warning',
+      'M4 5v5h5M4.5 10a8 8 0 1 1 1 7'],
+    rewindTurn:['Rewind turn?', 'Restore all files edited in this turn to their previous state.', 'Rewind turn', 'warning',
+      'M4 5v5h5M4.5 10a8 8 0 1 1 1 7'],
+    forceRevert:['Overwrite external edits?', 'One or more files were modified outside Wizza since this edit. Reverting will overwrite those changes.', 'Overwrite & revert', 'danger',
+      'M12 9v4m0 4h.01M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z']
   };
   const icon=path=>'<svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="'+path+'"/></svg>';
   let pending=false;

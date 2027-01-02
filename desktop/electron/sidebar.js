@@ -81,7 +81,6 @@ window.wizzaSessionTree=({sessions,draftTitle,deleteSession,trash,start})=>{
   });
   add.onclick=()=>ui.chooseFolder(project=>newChat(project));
   function newChat(project){
-    if(ui.streaming())return ui.toast('Finish the current reply before starting another chat.');
     input.value='';search.hidden=true;find.setAttribute('aria-expanded','false');
     collapsed.delete(project?.folder||'');
     start(project);
@@ -100,7 +99,7 @@ window.wizzaSessionTree=({sessions,draftTitle,deleteSession,trash,start})=>{
     if(!document.hidden&&!side.inert)for(const t of list.querySelectorAll('time'))t.textContent=age(+t.dataset.ts);
   },60000);
   function row(item,active){
-    const line=el('div','session-item'+(active?' active':''));
+    const line=el('div','session-item'+(active?' active':'')+(item.id===ui.streamingSessionId?.()?' is-streaming':''));
     const button=el('button','session-title',item.name);
     button.title=item.name;button.dir='auto';
     if(active)button.setAttribute('aria-current','true');
@@ -320,6 +319,7 @@ window.wizzaSessionTree=({sessions,draftTitle,deleteSession,trash,start})=>{
         const item=old.get(id)||tab(id),[open,close]=item.children;
         const selected=id===current.id&&view==='chat';
         item.classList.toggle('st-active',selected);
+        item.classList.toggle('is-streaming',id===ui.streamingSessionId?.());
         if(selected)open.setAttribute('aria-current','page');else open.removeAttribute('aria-current');
         const title=(folder?folder+' / ':'')+name;
         if(open.title!==title){

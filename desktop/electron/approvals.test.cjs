@@ -15,12 +15,21 @@ test('Approval scope and exact command boundaries',()=>{
     for(const action of ['mcp_connect','mcp_call','mcp_example'])assert.equal(policy(mode,action),false);
     assert.equal(policy(mode,'make_directory'),mode!=='ask');
     assert.equal(policy(mode,'apply_patch'),mode==='auto');
+    assert.equal(policy(mode,'apply_patch_set'),mode==='auto');
+    assert.equal(policy(mode,'move_file'),mode==='auto');
+    assert.equal(policy(mode,'delete_file'),false);
+    assert.equal(policy(mode,'read_web_page'),false);
+    assert.equal(policy(mode,'start_project_job'),false);
+    assert.equal(policy(mode,'stop_project_job'),mode!=='ask');
+    assert.equal(policy(mode,'inspect_preview',{path:'index.html'}),mode!=='ask');
+    assert.equal(policy(mode,'inspect_preview',{path:'index.html',allowCdn:true}),false);
+    assert.equal(policy(mode,'inspect_preview',{url:'http://127.0.0.1:5173'}),false);
     assert.equal(policy(mode,'create_file',{path:'sample.js'}),mode==='auto');
     assert.equal(policy(mode,'create_file',{path:'sample.txt'}),mode!=='ask');
   }
 });
 test('Only known actions can use Full Access',()=>{
-  for(const action of ['make_directory','create_file','apply_patch','run_command','run_node_check','mcp_connect','mcp_call'])
+  for(const action of ['make_directory','create_file','apply_patch','apply_patch_set','delete_file','move_file','run_command','run_node_check','start_project_job','stop_project_job','inspect_preview','read_web_page','mcp_connect','mcp_call'])
     assert.equal(policy('full-access',action),true);
   assert.equal(policy('full-access','unregistered'),false);
   assert.equal(policy('invalid','run_command'),false);
