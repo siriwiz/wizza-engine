@@ -41,6 +41,7 @@ if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 
 import wizza_vision
+from wizza_amd import WizzaAmdTelemetry
 from wizza_autotune import AutoTuneReport, auto_tune_config
 from wizza_console import console_plan, dense_label, draft_label, option, placement
 from wizza_engine import EngineError, WizzaEngineBridge, WizzaLlamaCppBridge, WizzaLogParser, WizzaNvml, WizzaWinSys
@@ -1124,6 +1125,10 @@ class _WizzaServerRuntime:
         self.log_parser = WizzaLogParser(self.log_path)
         self.win_sys = WizzaWinSys()
         self.nvml = WizzaNvml(int(cfg.get("gpu") or 0))
+        if not self.nvml.ok() and sys.platform.startswith("linux"):
+            amd_smi = WizzaAmdTelemetry(int(cfg.get("gpu") or 0))
+            if amd_smi.ok():
+                self.nvml = amd_smi
         self.gpu_name = self.nvml.name() if self.nvml.ok() else "NVIDIA CUDA GPU"
         self.gpu_arch = self.nvml.arch_label() if self.nvml.ok() else "NVIDIA CUDA"
         from wizza_host_policy import use_host

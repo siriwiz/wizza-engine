@@ -20,6 +20,11 @@ from pathlib import Path
 import wizza_library as _library
 from typing import Any
 
+if __package__:
+    from . import wizza_amd
+else:
+    import wizza_amd
+
 # ---------------------------------------------------------------------------
 # Hardware Profile Data Structures
 # ---------------------------------------------------------------------------
@@ -69,6 +74,7 @@ class GpuDeviceInfo:
     pcie_gen: int = 4
     pcie_width: int = 16
     uuid: str = ''
+    arch: str = ""  # AMD gfx target (gfx1201); empty on NVIDIA
 
     @property
     def cc(self) -> int:
@@ -84,10 +90,14 @@ class GpuDeviceInfo:
 
     @property
     def arch_family(self) -> str:
+        if self.arch:
+            return "AMD"
         return ARCH_FAMILIES.get(self.cc, "NVIDIA CUDA")
 
     @property
     def arch_label(self) -> str:
+        if self.arch:
+            return wizza_amd.arch_label(self.arch)
         return f"{self.arch_family} (sm_{self.cc})" if self.cc > 0 else "NVIDIA CUDA"
 
     @property
@@ -115,6 +125,8 @@ class HardwareProfile:
     l3_cores: int = 0
 
     def visible_gpus(self, env=None):
+        if any(g.arch for g in self.gpus):
+            return wizza_amd.visible(self.gpus, env or {})
         return wizza_devices.visible(self.gpus, env or {})
 
     def device(self, index: int) -> GpuDeviceInfo | None:
@@ -569,6 +581,9 @@ def discover_cuda_lib_dirs(wizza_root: Path, configured_dirs: list[str] | None =
 
 def probe_hardware(wizza_root: Path, configured_lib_dirs: list[str] | None = None) -> HardwareProfile:
     gpus = _probe_nvidia_gpus()
+    amd = []
+    if not gpus and sys.platform.startswith("linux"):
+        amd = gpus = [GpuDeviceInfo(**g) for g in wizza_amd.probe_amd_gpus()]
     ram_tot, ram_avail = _probe_ram()
     # On UMA systems (DGX Spark GB10 sm_121 / Jetson Orin sm_87), NVML may report 0 discrete VRAM
     # because GPU and CPU share unified memory. Populate from host unified RAM so tiering never under-sizes.
@@ -578,7 +593,8 @@ def probe_hardware(wizza_root: Path, configured_lib_dirs: list[str] | None = Non
             g.vram_free_mib = int(round(ram_avail * 1024))
     cpu_brand, logical, is_hybrid = _probe_cpu()
     logical, physical = _available_cores(logical)
-    cuda_dirs, cuda_src = discover_cuda_lib_dirs(wizza_root, configured_lib_dirs)
+    # On AMD keep the configured lib_dirs and add no CUDA runtime to the engine's library path.
+    cuda_dirs, cuda_src = ([], "ROCm") if amd else discover_cuda_lib_dirs(wizza_root, configured_lib_dirs)
     return HardwareProfile(
         gpus=gpus,
         ram_total_gib=ram_tot,
@@ -1827,7 +1843,7 @@ def _auto_tune_universal_gguf(
         )
         return cfg, rep
 
-    if primary.cc < 75:
+    if primary.cc < 75 and not primary.arch:
         warnings.append(f"GPU {primary.name} (sm_{primary.cc}) is older than Turing (sm_75); verify CUDA compatibility")
 
     # 1. Compute single-GPU vs multi-GPU effective usable VRAM
@@ -2785,9 +2801,11 @@ def auto_tune_config(
         warnings.append("Qwen4 DFlash2 unavailable: " + cfg["draft_reason"])
     cfg.pop("_auto_remote", None)
     cfg.pop("_require_p2p", None)
-    visible = env.get("CUDA_VISIBLE_DEVICES", os.getenv("CUDA_VISIBLE_DEVICES"))
+    amd = any(g.arch for g in hw.gpus)
+    visible = (wizza_amd.visible_mask(env, os.environ) if amd
+               else env.get("CUDA_VISIBLE_DEVICES", os.getenv("CUDA_VISIBLE_DEVICES")))
     if visible is not None:
-        # A native --gpu argument replaces CUDA_VISIBLE_DEVICES before CUDA init.
+        # A native --gpu argument replaces the CUDA or HIP visibility mask before GPU init.
         # Keep the caller's access boundary, including when tuning is disabled.
         _set_arg(args, "--gpu", None)
         cfg["args"] = args
@@ -2796,7 +2814,7 @@ def auto_tune_config(
             hw.gpus = hw.visible_gpus(env)
             if not hw.gpus:
                 enabled = False
-                warnings.append("Unresolved CUDA visibility mask. Automatic placement disabled.")
+                warnings.append(f"Unresolved {'HIP' if amd else 'CUDA'} visibility mask. Automatic placement disabled.")
             else:
                 cfg["gpu"] = hw.gpus[0].index
 
@@ -2875,7 +2893,18 @@ def auto_tune_config(
             draft_spec=draft_spec,
         )
 
+    def _drop_cuda_tuning() -> None:
+        # The child env is os.environ updated with cfg env, so a dropped key also lets the user's value through.
+        for k in wizza_amd.CUDA_TUNING_KEYS:
+            env.pop(k, None)
+
     if not enabled or not hw.gpus:
+        if amd:
+            _drop_cuda_tuning()
+            cfg["env"] = env
+            masked = hw.visible_gpus(env) if visible is not None else []
+            if masked:
+                cfg["gpu"] = masked[0].index  # Telemetry follows the card the mask leaves to the engine.
         if enabled and not hw.gpus:
             warnings.append("NVML unavailable — keeping static config defaults")
         rep = AutoTuneReport(
@@ -2939,7 +2968,7 @@ def auto_tune_config(
     if placement.intersection(args):
         # Leave an explicit native layout alone, never append a competing cache.
         peers = []
-    elif primary.index != 0 or len(hw.gpus) > 1:
+    elif (amd and visible is None) or primary.index != 0 or len(hw.gpus) > 1:
         if not (cfg.get("multi_gpu", True) is not False and primary_overflows and not primary.is_uma):
             peers = []
         ordered = [primary, *(hw.device(i) for i in peers)]
@@ -2961,7 +2990,7 @@ def auto_tune_config(
         peers = []
 
     legacy_flash = bool(legacy_codes)
-    if primary.cc < 75 and not legacy_flash:
+    if primary.cc < 75 and not legacy_flash and not amd:
         warnings.append(f"GPU {primary.name} (sm_{primary.cc}) is older than Turing (sm_75); binary targets sm_75-sm_121")
 
     # 2. GPU Architecture Kernel Profile (sm_75 / sm_80 / sm_86 / sm_87 / sm_89 / sm_90 / sm_100 / sm_120 / sm_121 DGX Spark)
@@ -2985,7 +3014,9 @@ def auto_tune_config(
             env.pop("WIZZA_GDN_TC", None)
             env.pop("WIZZA_GDN_TC_NP", None)
 
-    if cc == 121 or primary.is_dgx_spark:
+    if amd:
+        arch_tier = primary.arch_label
+    elif cc == 121 or primary.is_dgx_spark:
         # NVIDIA DGX Spark (Blackwell GB10, sm_121, 128 GB Unified LPDDR5X): measured BW-7 + Wizza HyperCore stack
         arch_tier = f"Blackwell GB10 · DGX Spark (sm_{cc})"
         env["WIZZA_SM121_PERF"] = "1"
@@ -3492,6 +3523,13 @@ def auto_tune_config(
         for flag in ("--draft", "--draft-fallback", "--mtp", "--mtp-q4", "--spec", "--draft-cap", "--draft-conf"):
             _set_arg(args, flag, _get_arg(original_args, flag))
         env.pop("WIZZA_DRAFT_AUTO_LANG", None)
+    if amd:
+        _drop_cuda_tuning()
+        # HIP allocates past the plan while it reads a long prompt: on an RX 9070 XT driving a desktop, 1536 MiB
+        # left 257 MiB free at the peak and 2048 MiB leaves 769, at the same speed within run-to-run variation.
+        if int(_get_arg(args, "--vram-reserve-mib") or 0) < 2048:
+            _set_arg(args, "--vram-reserve-mib", "2048")
+            changes.append("AMD: 2048 MiB of VRAM kept free")
     cfg["args"] = args
     cfg["env"] = env
 
@@ -3561,7 +3599,7 @@ def auto_tune_config(
     gdn_tc_label = (
         f"GDN-TC NP={env.get('WIZZA_GDN_TC_NP', '3')}"
         if env.get("WIZZA_GDN_TC") == "1"
-        else "GDN Bit-Exact"
+        else ("GDN engine default" if amd else "GDN Bit-Exact")
     )
     prefill_chunk = _get_arg(args, "--prefill", "auto:16384") or "auto:16384"
     prefill_ring = env.get("WIZZA_PREFILL_RING", "auto")
@@ -3612,7 +3650,7 @@ def format_autotune_lines(rep: AutoTuneReport) -> list[str]:
     lines.append(
         f"[wizza] AUTOTUNE  Host {rep.hardware.cpu_brand} ({rep.hardware.logical_cores}T)  |  "
         f"RAM {rep.hardware.ram_total_gib:.1f} GiB ({rep.hardware.ram_avail_gib:.1f} GiB free)  |  "
-        f"CUDA {rep.cuda_source}"
+        f"{'HIP' if g.arch else 'CUDA'} {rep.cuda_source}"
     )
     lines.append(
         f"[wizza] AUTOTUNE  Plan [{rep.preset_kind.upper()}] {rep.drafter_label} · "
@@ -3659,8 +3697,8 @@ def _cli_main(argv: list[str] | None = None) -> int:
         g = rep.hardware.device(rep.primary_gpu_index) or rep.hardware.primary_gpu
         if g:
             extra = f" (+{len(rep.multi_gpu_indices)} GPU)" if rep.multi_gpu_indices else ""
-            print(f"GPU    : {g.name} ({g.vram_total_gib:.1f} GiB · sm_{g.cc}){extra} | RAM {rep.hardware.ram_total_gib:.1f} GiB")
-            print(f"AUTO   : Tier {rep.vram_tier} / {rep.ram_tier} · KV {rep.kv_mode} ({rep.max_context // 1024}K) · CUDA {rep.cuda_source}")
+            print(f"GPU    : {g.name} ({g.vram_total_gib:.1f} GiB · {g.arch or f'sm_{g.cc}'}){extra} | RAM {rep.hardware.ram_total_gib:.1f} GiB")
+            print(f"AUTO   : Tier {rep.vram_tier} / {rep.ram_tier} · KV {rep.kv_mode} ({rep.max_context // 1024}K) · {'HIP' if g.arch else 'CUDA'} {rep.cuda_source}")
         else:
             print(f"GPU    : NVIDIA NVML not detected | RAM {rep.hardware.ram_total_gib:.1f} GiB")
             print(f"AUTO   : Fallback static config · CUDA {rep.cuda_source}")
