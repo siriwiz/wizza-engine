@@ -20,6 +20,23 @@ from qwen4_native_decoder import Qwen4Decoder, format_qwen4_chat
 from wizza_tokenizer import parse_qwen4_tool_calls
 
 
+def _salvage_tools(raw, tools, cleaned, calls, cancelled=False):
+    """Never drop an unclosed tool call in silence.
+
+    Returns (calls, text_to_show). A call is repaired only when nothing but the
+    final </tool_call> is missing. Anything else goes back as text.
+    """
+    if calls and "<tool_call>" not in cleaned:
+        return calls, ""
+    stripped = raw.rstrip()
+    if (not cancelled and stripped.endswith("</function>")
+            and stripped.count("<parameter=") == stripped.count("</parameter>")):
+        again_clean, again = _parse_qwen4_tools(stripped + "\n</tool_call>", tools)
+        if len(again) > len(calls) and "<tool_call>" not in again_clean:
+            return again, ""
+    return calls, cleaned if calls else raw
+
+
 def _parse_qwen4_tools(text, tools):
     """Share the schema-aware XML/JSON decoder while enforcing the request's allowlist."""
     valid = {t.get("function", t)["name"] for t in tools}
@@ -491,7 +508,11 @@ class NativeQwen4:
             call_parts.append(pending)
             if wizza_progress and (draft or pending):
                 yield "tool_preview", "".join(draft) + pending
-            _cleaned, calls = _parse_qwen4_tools("".join(call_parts), tools)
+            raw_calls = "".join(call_parts)
+            cleaned, calls = _parse_qwen4_tools(raw_calls, tools)
+            calls, lost = _salvage_tools(raw_calls, tools, cleaned, calls, bool(cancel and cancel.is_set()))
+            if lost:
+                yield "content", lost
         elif pending:
             yield channel, pending
 
