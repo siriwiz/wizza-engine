@@ -163,16 +163,22 @@ async function operate(root,tool,args) {
     return {matches,checked,limited:checked<names.length||names.length===400||matches.length>=40};
   }
   if(tool==='read_file'||tool==='read_files') {
-    const batch=tool==='read_files'?args.files:[args];
-    if(!Array.isArray(batch)||!batch.length||batch.length>12)throw Error('Choose 1–12 files.');
+    const asked=tool==='read_files'?args.files:[args];
+    if(!Array.isArray(asked)||!asked.length)throw Error('Choose 1–12 files: files must be a non-empty list of {path}.');
+    const batch=asked.slice(0,12), skipped=asked.slice(12).map(f=>f.path);
     const files=await Promise.all(batch.map(async f=>{
-      const source=await read(root,f.path);
+      let source;
+      try{source=await read(root,f.path);}
+      catch(error){
+        if(tool==='read_file')throw error;
+        return {path:f.path,error:error.message,text:'',totalLines:0,truncated:false};
+      }
       const start=Math.max(0,Math.trunc(f.start||1)-1), lines=source.split(/\r?\n/);
       const part=lines.slice(start,start+Math.min(800,Math.max(1,Math.trunc(f.count||400)))).join('\n');
       const text=part.slice(0,Math.floor(24000/batch.length));
       return {path:f.path,start:start+1,text,totalLines:lines.length,truncated:text.length<part.length||start+text.split('\n').length<lines.length};
     }));
-    return {files};
+    return skipped.length?{files,skipped,note:'Only 12 files per call. Read the skipped ones next.'}:{files};
   }
   if(tool==='publish_artifact') {
     const content=await read(root,name);
@@ -275,7 +281,10 @@ function register({win,app,dialog,ipcMain,trusted,qaFolder}) {
         const script=node?await resolveFile(root,args.path):null;
         const original=node?await read(root,args.path):null;
         const command=node?'node '+JSON.stringify(args.path):args.command;
-        if(typeof command!=='string'||!command.trim()||command.length>4000||command.includes('\0')||!key||commands.size)throw Error('Provide one short Windows PowerShell command at a time.');
+        if(typeof command!=='string'||!command.trim())throw Error('Missing argument: command.');
+        if(command.length>4000)throw Error('Command too long: '+command.length+' characters, limit 4000. Split it.');
+        if(command.includes('\0')||!key)throw Error('Invalid command.');
+        if(commands.size)throw Error('Another command is still running.');
         const controller=new AbortController();
         commands.set(key,controller);
         try {
