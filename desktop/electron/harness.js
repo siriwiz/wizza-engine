@@ -161,7 +161,7 @@
     const searches=new Map();
     let searchDeclined=false;
     const pending = new Map(), sideEffects=new Map(), outputs=new Map();
-    let recovery=0, lastRetry=0, refocused=false, finalizing=false, originalMessages, summary;
+    let effort=null, recovery=0, lastRetry=0, refocused=false, finalizing=false, originalMessages, summary;
     let retried=false, nudges=0;
     let first, last, rateTokens=0, rateMs=0, repeats=0, signature='', draft='';
     function log(label,detail='',kind='phase') {
@@ -493,6 +493,10 @@
           if(!history.length && recovery>=2)fail('No answer was received after two retries. No tools ran.');
           recovery++;
           retried=true;
+          // Retry without reasoning: a model that calls a tool while still thinking would do it again.
+          if(!effort)effort={reasoning_effort:payload.reasoning_effort,qwen4_native:payload.qwen4_native};
+          payload.reasoning_effort='none';
+          delete payload.qwen4_native;
           if(recovery===1 || resume){
             lastRetry=history.length;
             let prompt='Your last response contained no usable answer or native tool call. Continue from the confirmed results. Do not repeat completed actions. If work remains, send the next enabled tool call through the tool interface, outside reasoning. Otherwise answer now in my language.';
@@ -576,7 +580,10 @@
           }
           signal.throwIfAborted();
           // The retry budget counts consecutive failures, so real progress resets it.
-          if(result.ok && name!=='update_plan' && !event.detail?.includes('Previous result')){recovery=0;refocused=false;nudges=0;}
+          if(result.ok && name!=='update_plan' && !event.detail?.includes('Previous result')){
+            recovery=0;refocused=false;nudges=0;
+            if(effort){for(const [k,v] of Object.entries(effort))if(v===undefined)delete payload[k];else payload[k]=v;effort=null;}
+          }
           let output=JSON.stringify(result);
           if(output.length>14000 && permitted.has('read_tool_output') && outputs.size<24 && name!=='read_tool_output'){
             const key='output_'+(outputs.size+1);

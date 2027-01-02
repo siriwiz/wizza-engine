@@ -38,6 +38,13 @@ test('repeated empty replies without progress stop with a reason',async()=>{
   assert.match(msg.run.stopReason,/No usable reply/);
 });
 
+test('a retry turns reasoning off until a tool succeeds again',async()=>{
+  const off=await drive([read(),{}]);
+  assert.strictEqual(off.payload.reasoning_effort,'none');
+  const restored=await drive([read(),{},read(),{say:'Done.'}]);
+  assert.strictEqual('reasoning_effort' in restored.payload,false);
+});
+
 test('a missing argument is named',async()=>{
   const {msg}=await drive([{call:'create_file',args:{content:'x'}},{say:'Done.'}]);
   assert.ok(msg.run.events.some(e=>e.error && /Missing argument: path/.test(e.output)));
